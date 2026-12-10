@@ -120,6 +120,8 @@ mod tests {
             now: "2026-12-10T16:00:00Z".parse().unwrap(),
             scroll: 0,
             home: None,
+            selected: None,
+            notice: None,
         };
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
         let l = lines_of(t.backend().buffer());

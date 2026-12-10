@@ -58,14 +58,17 @@ the list of all registered projects.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, arrows | scroll or select |
-| `Enter` | open the selected plan or project |
+| `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open it (a task card comes later); on the plans and projects screens: open the selected plan or project |
 | `Esc` | go back |
 | `t` | timeline |
 | `p` | past plans |
 | `a` | all projects |
 | `f` | forget a missing project (on the all-projects screen) |
 | `q`, Ctrl-C | quit |
+
+While the viewer runs it captures the mouse, so selecting terminal text needs Option held
+(macOS) or Shift held (most Linux terminals).
 
 Status icons: ⬜ defined, 🔄 in progress, ⏳ stalled, ✅ done, ❌ failed, 🚫 cancelled.
 

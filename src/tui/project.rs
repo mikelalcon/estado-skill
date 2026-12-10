@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,10 +19,12 @@ use unicode_width::UnicodeWidthStr;
 use super::all::{self, ProjectSummary};
 use super::glyphs::{self, ago, fit};
 use super::{plans, timeline};
+use crate::cli::Cmd;
+use crate::commands;
 use crate::event::Stall;
-use crate::ids::TaskId;
+use crate::ids::{QId, TaskId};
 use crate::replay::{Board, Plan, Status, Task};
-use crate::store::Store;
+use crate::store::{CmdError, Store};
 use crate::{clock, git, project, registry, status};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -42,6 +47,27 @@ enum Screen {
     All,
 }
 
+/// What a line of the project screen stands for. Selection is by identity, so it survives
+/// a live reload that moves lines around.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Question(QId),
+    Task(TaskId),
+}
+
+/// One screen line and what a click or Enter on it means. The renderer and the hit test
+/// both read this list, so they cannot disagree.
+pub struct BodyLine {
+    pub line: Line<'static>,
+    pub target: Option<Target>,
+}
+
+impl BodyLine {
+    fn plain(line: Line<'static>) -> BodyLine {
+        BodyLine { line, target: None }
+    }
+}
+
 pub enum Start {
     Project(PathBuf),
     All,
@@ -56,6 +82,9 @@ pub struct ProjectView<'a> {
     pub now: jiff::Timestamp,
     pub scroll: u16,
     pub home: Option<PathBuf>,
+    pub selected: Option<Target>,
+    /// One line shown in place of the footer.
+    pub notice: Option<&'a str>,
 }
 
 /// Delivery markers per visible task. A false answer from git is not remembered across
@@ -160,7 +189,7 @@ fn poll_due(last: Instant, now: Instant) -> bool {
 }
 
 /// The OPEN QUESTIONS block, cut to `max_h` lines with a `… N more` row when it does not fit.
-fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<Line<'static>> {
+fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<BodyLine> {
     let Some(plan) = v.board.plans.get(v.plan) else {
         return Vec::new();
     };
@@ -168,34 +197,46 @@ fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<Line<'stat
     if open.is_empty() || max_h < 2 {
         return Vec::new();
     }
-    let mut rows: Vec<Line<'static>> = open
+    let past = is_past(v);
+    let mut rows: Vec<BodyLine> = open
         .iter()
         .map(|q| {
             let task = q.task.map(|t| format!("task {t} · ")).unwrap_or_default();
             let right = format!("{task}{}", ago(q.asked, v.now));
-            row(
-                &format!("  {}  {}", q.q, q.text),
-                &right,
-                width,
-                Style::new(),
-            )
+            let mark = if q.recall_pending && !past {
+                format!(" {}", glyphs::RECALL)
+            } else {
+                String::new()
+            };
+            BodyLine {
+                line: row(
+                    &format!("  {}{mark}  {}", q.q, q.text),
+                    &right,
+                    width,
+                    Style::new(),
+                ),
+                target: Some(Target::Question(q.q)),
+            }
         })
         .collect();
-    let title = if is_past(v) {
+    let title = if past {
         "❓ QUESTIONS LEFT OPEN WHEN THIS PLAN ENDED"
     } else {
         "❓ OPEN QUESTIONS"
     };
-    let mut out = vec![Line::styled(title, HEAD)];
+    let mut out = vec![BodyLine::plain(Line::styled(title, HEAD))];
     if rows.len() + 2 > max_h {
         let keep = max_h.saturating_sub(2);
         let more = rows.len() - keep;
         rows.truncate(keep);
         out.extend(rows);
-        out.push(Line::styled(format!("  … {more} more"), DIM));
+        out.push(BodyLine::plain(Line::styled(
+            format!("  … {more} more"),
+            DIM,
+        )));
     } else {
         out.extend(rows);
-        out.push(Line::raw(""));
+        out.push(BodyLine::plain(Line::raw("")));
     }
     out
 }
@@ -204,13 +245,13 @@ fn id_width<'a>(ids: impl Iterator<Item = &'a Task>) -> usize {
     ids.map(|t| t.id.to_string().width()).max().unwrap_or(0)
 }
 
-/// Tasks, decisions: the part that scrolls.
-fn body_lines(v: &ProjectView, width: usize) -> Vec<Line<'static>> {
+/// Tasks, decisions: the part that scrolls. Tasks are selectable; decisions are not.
+fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
     let Some(plan) = v.board.plans.get(v.plan) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    out.push(Line::styled("TASKS", HEAD));
+    out.push(BodyLine::plain(Line::styled("TASKS", HEAD)));
     let tasks = plan.visible_tasks();
     let top_w = id_width(tasks.iter().copied().filter(|t| !t.id.is_sub()));
     let sub_w = id_width(tasks.iter().copied().filter(|t| t.id.is_sub()));
@@ -230,19 +271,22 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<Line<'static>> {
             Status::Done | Status::Cancelled => DIM,
             _ => Style::new(),
         };
-        out.push(row(&left, &task_right(plan, t, v), width, style));
+        out.push(BodyLine {
+            line: row(&left, &task_right(plan, t, v), width, style),
+            target: Some(Target::Task(t.id)),
+        });
     }
     if !plan.decisions.is_empty() {
-        out.push(Line::raw(""));
-        out.push(Line::styled("DECISIONS", HEAD));
+        out.push(BodyLine::plain(Line::raw("")));
+        out.push(BodyLine::plain(Line::styled("DECISIONS", HEAD)));
         let skip = plan.decisions.len().saturating_sub(3);
         for d in &plan.decisions[skip..] {
-            out.push(row(
+            out.push(BodyLine::plain(row(
                 &format!("  {}  {}", d.d, d.text),
                 "",
                 width,
                 Style::new(),
-            ));
+            )));
         }
     }
     out
@@ -258,22 +302,19 @@ fn max_body_scroll(lines: usize, height: u16) -> u16 {
     lines.saturating_sub(height as usize).min(u16::MAX as usize) as u16
 }
 
-fn question_height(v: &ProjectView, width: usize, area_h: u16) -> u16 {
-    question_lines(v, width, area_h as usize / 2).len() as u16
+/// Everything the project screen shows, laid out for `area`. Rendering and hit-testing
+/// both start here.
+struct Parts {
+    /// Title, questions, body, resume, footer.
+    rows: Vec<Rect>,
+    questions: Vec<BodyLine>,
+    body: Vec<BodyLine>,
+    resume: Option<Line<'static>>,
+    /// The body scroll, clamped.
+    scroll: u16,
 }
 
-/// How far the body can scroll in `area`.
-pub fn max_scroll(v: &ProjectView, area: Rect) -> u16 {
-    let q = question_height(v, area.width as usize, area.height);
-    let extra = 2 + q + u16::from(resume_line(v, 1).is_some());
-    let h = area.height.saturating_sub(extra);
-    max_body_scroll(body_lines(v, area.width as usize).len(), h)
-}
-
-pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
+fn parts(v: &ProjectView, area: Rect) -> Parts {
     let w = area.width as usize;
     let resume = resume_line(v, w);
     let questions = question_lines(v, w, area.height as usize / 2);
@@ -284,7 +325,88 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         Constraint::Length(u16::from(resume.is_some())),
         Constraint::Length(1),
     ])
-    .split(area);
+    .split(area)
+    .to_vec();
+    let body = body_lines(v, w);
+    let scroll = v.scroll.min(max_body_scroll(body.len(), rows[2].height));
+    Parts {
+        rows,
+        questions,
+        body,
+        resume,
+        scroll,
+    }
+}
+
+/// How far the body can scroll in `area`.
+pub fn max_scroll(v: &ProjectView, area: Rect) -> u16 {
+    let p = parts(v, area);
+    max_body_scroll(p.body.len(), p.rows[2].height)
+}
+
+/// The selectable items on screen, in reading order (questions, then tasks).
+fn targets(v: &ProjectView, area: Rect) -> Vec<Target> {
+    let p = parts(v, area);
+    p.questions
+        .iter()
+        .chain(&p.body)
+        .filter_map(|l| l.target)
+        .collect()
+}
+
+/// What a left click at terminal cell (`x`, `y`) hits; `None` for headers, decisions,
+/// blanks, the footer and anything outside the screen.
+fn target_at(v: &ProjectView, area: Rect, x: u16, y: u16) -> Option<Target> {
+    if area.width == 0 || area.height == 0 || x < area.x || x >= area.x + area.width {
+        return None;
+    }
+    let p = parts(v, area);
+    let within = |r: Rect| (y >= r.y && y - r.y < r.height).then(|| (y - r.y) as usize);
+    if let Some(i) = within(p.rows[1]) {
+        return p.questions.get(i)?.target;
+    }
+    let i = within(p.rows[2])?;
+    p.body.get(p.scroll as usize + i)?.target
+}
+
+/// The body scroll that keeps the selected line visible, when it needs to change.
+fn follow_scroll(v: &ProjectView, area: Rect) -> Option<u16> {
+    let sel = v.selected?;
+    let p = parts(v, area);
+    let idx = p.body.iter().position(|l| l.target == Some(sel))?;
+    let h = p.rows[2].height as usize;
+    let top = p.scroll as usize;
+    let new = if idx < top {
+        // The first task keeps its TASKS header in view.
+        if idx <= 1 { 0 } else { idx }
+    } else if h > 0 && idx >= top + h {
+        idx + 1 - h
+    } else {
+        return None;
+    };
+    Some(new.min(max_body_scroll(p.body.len(), p.rows[2].height) as usize) as u16)
+}
+
+pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let Parts {
+        rows,
+        questions,
+        body,
+        resume,
+        scroll,
+    } = parts(v, area);
+    let shown = |l: BodyLine| {
+        if l.target.is_some() && l.target == v.selected {
+            l.line
+                .patch_style(Style::new().add_modifier(Modifier::REVERSED))
+        } else {
+            l.line
+        }
+    };
 
     let (done, total) = v
         .board
@@ -300,22 +422,29 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
     f.render_widget(Paragraph::new(row(&title, &right, w, HEAD)), rows[0]);
 
-    f.render_widget(Paragraph::new(questions), rows[1]);
-
-    let lines = body_lines(v, w);
-    let scroll = v.scroll.min(max_body_scroll(lines.len(), rows[2].height));
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), rows[2]);
+    f.render_widget(
+        Paragraph::new(questions.into_iter().map(shown).collect::<Vec<_>>()),
+        rows[1],
+    );
+    f.render_widget(
+        Paragraph::new(body.into_iter().map(shown).collect::<Vec<_>>()).scroll((scroll, 0)),
+        rows[2],
+    );
 
     if let Some(r) = resume {
         f.render_widget(Paragraph::new(r), rows[3]);
     }
-    let footer = if is_past(v) {
-        fit("[Esc] back  [t] timeline  [q] quit", w)
-    } else {
+    let footer = if let Some(n) = v.notice {
+        fit(n, w)
+    } else if is_past(v) {
+        fit("[enter] open  [Esc] back  [t] timeline  [q] quit", w)
+    } else if w >= 62 {
         fit(
-            "[t] timeline  [p] past plans  [a] all projects  [q] quit",
+            "[enter] open  [t] timeline  [p] past plans  [a] all  [q] quit",
             w,
         )
+    } else {
+        fit("[enter] open  [t] timeline  [p] past  [a] all  [q] quit", w)
     };
     f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
 }
@@ -338,13 +467,20 @@ struct App {
     last_delivery: Instant,
     last_poll: Instant,
     screen: Screen,
-    selected: usize,
+    /// The highlighted row on the plans and all-projects screens.
+    cursor: usize,
+    /// The selected line on the project and past-plan screens, by identity.
+    selected: Option<Target>,
+    /// Where `selected` last sat in the target list, for the fallback after it vanishes.
+    sel_index: usize,
+    /// The terminal area last seen, for selection upkeep outside key and mouse events.
+    area: Rect,
     home: Option<PathBuf>,
     rows: Vec<ProjectSummary>,
     last_all: Instant,
     /// The open project came from the all projects screen, so Esc goes back there.
     from_all: bool,
-    /// One-line message shown in place of the footer on the All screen.
+    /// One-line message shown in place of the footer.
     notice: Option<String>,
 }
 
@@ -367,7 +503,10 @@ impl App {
             last_delivery: Instant::now(),
             last_poll: Instant::now(),
             screen: Screen::Project,
-            selected: 0,
+            cursor: 0,
+            selected: None,
+            sel_index: 0,
+            area: Rect::new(0, 0, 80, 24),
             home,
             rows: Vec::new(),
             last_all: Instant::now(),
@@ -402,7 +541,7 @@ impl App {
     /// Fresh entry or return from a project: the cursor lands on the open project's row,
     /// else on row 0.
     fn enter_all(&mut self) {
-        self.selected = 0;
+        self.cursor = 0;
         self.refresh_rows(self.root.clone());
         self.go(Screen::All);
     }
@@ -419,9 +558,9 @@ impl App {
             .collect();
         all::sort(&mut rows);
         if let Some(i) = keep.and_then(|k| rows.iter().position(|r| r.root == k)) {
-            self.selected = i;
+            self.cursor = i;
         }
-        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.cursor = self.cursor.min(rows.len().saturating_sub(1));
         self.rows = rows;
         self.last_all = Instant::now();
     }
@@ -432,11 +571,11 @@ impl App {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Char('j') | KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
+                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
             }
-            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Enter => {
-                if let Some(r) = self.rows.get(self.selected).filter(|r| !r.missing) {
+                if let Some(r) = self.rows.get(self.cursor).filter(|r| !r.missing) {
                     let (root, name) = (r.root.clone(), r.name.clone());
                     match self.load_project(root) {
                         Ok(()) => self.from_all = true,
@@ -445,11 +584,11 @@ impl App {
                 }
             }
             KeyCode::Char('f') => {
-                if let (Some(r), Some(home)) = (self.rows.get(self.selected), &self.home)
+                if let (Some(r), Some(home)) = (self.rows.get(self.cursor), &self.home)
                     && r.missing
                 {
                     let _ = registry::forget(home, &r.root);
-                    let keep = self.rows.get(self.selected + 1).map(|r| r.root.clone());
+                    let keep = self.rows.get(self.cursor + 1).map(|r| r.root.clone());
                     self.refresh_rows(keep);
                 }
             }
@@ -473,7 +612,7 @@ impl App {
     fn poll_log(&mut self) -> bool {
         if self.screen == Screen::All {
             if all_due(self.last_all, Instant::now()) {
-                let keep = self.rows.get(self.selected).map(|r| r.root.clone());
+                let keep = self.rows.get(self.cursor).map(|r| r.root.clone());
                 self.refresh_rows(keep);
                 return true;
             }
@@ -482,19 +621,27 @@ impl App {
         let Some(store) = &self.store else {
             return false;
         };
-        let stamp = log_stamp(&store.log_path());
-        let changed = stamp != self.stamp;
+        let changed = log_stamp(&store.log_path()) != self.stamp;
         if changed {
-            self.stamp = stamp;
-            if let Ok(b) = store.board() {
-                self.board = b;
-            }
+            self.reload_board();
+            self.reconcile_selection();
+            return true;
         }
-        if changed || self.last_delivery.elapsed() >= DELIVERY_EVERY {
+        if self.last_delivery.elapsed() >= DELIVERY_EVERY {
             self.refresh_delivery();
             return true;
         }
         false
+    }
+
+    /// Re-read the log into the board.
+    fn reload_board(&mut self) {
+        let Some(store) = &self.store else { return };
+        self.stamp = log_stamp(&store.log_path());
+        if let Ok(b) = store.board() {
+            self.board = b;
+        }
+        self.refresh_delivery();
     }
 
     fn view(&self, plan: usize) -> ProjectView<'_> {
@@ -509,6 +656,139 @@ impl App {
             now: clock::now().timestamp(),
             scroll: self.scroll,
             home: registry::home(),
+            selected: self.selected,
+            notice: self.notice.as_deref(),
+        }
+    }
+
+    /// The project or past-plan view on screen, if that is the current screen.
+    fn project_view(&self) -> Option<ProjectView<'_>> {
+        match self.screen {
+            Screen::Project => Some(self.view(self.last_plan())),
+            Screen::PastPlan(i) => Some(self.view(i)),
+            _ => None,
+        }
+    }
+
+    /// Keep `selected` pointing at something that is on screen: the same item when it still
+    /// is, else the target now at its old position (the nearest one).
+    fn reconcile_selection(&mut self) {
+        let Some(sel) = self.selected else { return };
+        let Some(v) = self.project_view() else { return };
+        let ts = targets(&v, self.area);
+        match ts.iter().position(|t| *t == sel) {
+            Some(i) => self.sel_index = i,
+            None => {
+                let i = self.sel_index.min(ts.len().saturating_sub(1));
+                self.selected = ts.get(i).copied();
+                self.sel_index = i;
+            }
+        }
+    }
+
+    fn select(&mut self, t: Target) {
+        self.selected = Some(t);
+        if let Some(v) = self.project_view()
+            && let Some(i) = targets(&v, self.area).iter().position(|x| *x == t)
+        {
+            self.sel_index = i;
+        }
+    }
+
+    /// Move the selection `delta` targets, stopping at the ends, and scroll to keep it visible.
+    /// Past the last target it still scrolls, so decisions below the tasks can be read.
+    fn move_selection(&mut self, delta: i32) {
+        let Some(v) = self.project_view() else { return };
+        let ts = targets(&v, self.area);
+        let max = max_scroll(&v, self.area);
+        if ts.is_empty() {
+            self.scroll = if delta > 0 {
+                (self.scroll + 1).min(max)
+            } else {
+                self.scroll.saturating_sub(1)
+            };
+            return;
+        }
+        let cur = self
+            .selected
+            .and_then(|s| ts.iter().position(|t| *t == s))
+            .or(self.selected.map(|_| self.sel_index.min(ts.len() - 1)));
+        let new = match cur {
+            None => 0,
+            Some(i) => (i as i64 + delta as i64).clamp(0, ts.len() as i64 - 1) as usize,
+        };
+        let at_end = cur == Some(new);
+        self.selected = Some(ts[new]);
+        self.sel_index = new;
+        if at_end && delta > 0 {
+            self.scroll = (self.scroll + 1).min(max);
+        } else if at_end && new == 0 {
+            self.scroll = 0;
+        } else if let Some(v) = self.project_view()
+            && let Some(s) = follow_scroll(&v, self.area)
+        {
+            self.scroll = s;
+        }
+    }
+
+    /// Enter or click on a selected line.
+    fn activate(&mut self, t: Target) {
+        match t {
+            Target::Question(q) => self.recall(q),
+            Target::Task(id) => self.open_task(id),
+        }
+    }
+
+    /// Hook for the task card (opened by Enter or a click on a task).
+    fn open_task(&mut self, _id: TaskId) {}
+
+    /// Ask the agent to put question `q` to the user again, through the same write path as
+    /// `estado recall`. Whatever the store says about `q` now, not what the screen showed.
+    fn recall(&mut self, q: QId) {
+        if matches!(self.screen, Screen::PastPlan(_)) {
+            self.notice = Some(format!(
+                "{q} belongs to an older plan and cannot be recalled"
+            ));
+            return;
+        }
+        let (Some(store), Some(root)) = (&self.store, &self.root) else {
+            return;
+        };
+        let notice = match commands::run_write(store, &Cmd::Recall { q }, root) {
+            Ok(_) => format!("{q} sent to the agent"),
+            Err(CmdError::Usage(m)) if m.contains("is not open") => {
+                format!("{q} is no longer open")
+            }
+            Err(CmdError::Usage(m)) => m,
+            Err(CmdError::Io(m)) => format!("could not write the log: {m}"),
+        };
+        self.notice = Some(notice);
+        // Show the new state at once; the board may also have been stale.
+        self.reload_board();
+        self.reconcile_selection();
+    }
+
+    fn mouse(&mut self, m: MouseEvent, area: Rect) {
+        self.area = area;
+        let wheel = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        match m.kind {
+            MouseEventKind::ScrollDown => {
+                self.key(wheel(KeyCode::Char('j')), area);
+            }
+            MouseEventKind::ScrollUp => {
+                self.key(wheel(KeyCode::Char('k')), area);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.notice = None;
+                let hit = self
+                    .project_view()
+                    .and_then(|v| target_at(&v, area, m.column, m.row));
+                if let Some(t) = hit {
+                    self.select(t);
+                    self.activate(t);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -523,7 +803,7 @@ impl App {
                 f,
                 area,
                 &self.rows,
-                self.selected,
+                self.cursor,
                 clock::now().timestamp(),
                 self.notice.as_deref(),
             ),
@@ -534,13 +814,15 @@ impl App {
                     timeline::render_timeline(f, area, p, self.scroll);
                 }
             }
-            Screen::Plans => plans::render_plans(f, area, &self.board, self.selected),
+            Screen::Plans => plans::render_plans(f, area, &self.board, self.cursor),
         }
     }
 
     fn go(&mut self, screen: Screen) {
         self.screen = screen;
         self.scroll = 0;
+        self.selected = None;
+        self.sel_index = 0;
     }
 
     /// Returns true to quit.
@@ -548,6 +830,8 @@ impl App {
         if k.kind != KeyEventKind::Press {
             return false;
         }
+        self.area = area;
+        self.notice = None;
         if self.screen == Screen::All {
             return self.key_all(k);
         }
@@ -575,14 +859,24 @@ impl App {
             },
             _ if self.screen == Screen::Plans && (down || up) => {
                 let last = self.last_plan();
-                self.selected = if down {
-                    (self.selected + 1).min(last)
+                self.cursor = if down {
+                    (self.cursor + 1).min(last)
                 } else {
-                    self.selected.saturating_sub(1)
+                    self.cursor.saturating_sub(1)
                 };
             }
+            _ if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) && (down || up) => {
+                self.reconcile_selection();
+                self.move_selection(if down { 1 } else { -1 });
+            }
+            KeyCode::Enter if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
+                self.reconcile_selection();
+                if let Some(t) = self.selected {
+                    self.activate(t);
+                }
+            }
             KeyCode::Enter if self.screen == Screen::Plans => {
-                let i = self.selected.min(self.last_plan());
+                let i = self.cursor.min(self.last_plan());
                 // The current plan opens as the live project screen.
                 if i < self.last_plan() {
                     self.go(Screen::PastPlan(i));
@@ -600,8 +894,8 @@ impl App {
                 self.go(Screen::Timeline(i));
             }
             KeyCode::Char('p') => {
-                self.selected = self.last_plan();
                 self.go(Screen::Plans);
+                self.cursor = self.last_plan();
             }
             KeyCode::Char('a') => self.enter_all(),
             _ => {}
@@ -626,6 +920,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
                     }
                     dirty = true;
                 }
+                Event::Mouse(m) => {
+                    let size = terminal.size()?;
+                    app.mouse(m, Rect::new(0, 0, size.width, size.height));
+                    dirty = true;
+                }
                 Event::Resize(..) => dirty = true,
                 _ => {}
             }
@@ -644,7 +943,15 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
 pub fn run(start: Start) -> std::io::Result<()> {
     let mut app = App::new(start)?;
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &mut app);
+    // ratatui's panic hook restores the screen; mouse capture is ours to release too.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        previous(info);
+    }));
+    let result = crossterm::execute!(std::io::stdout(), EnableMouseCapture)
+        .and_then(|()| event_loop(&mut terminal, &mut app));
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -699,6 +1006,8 @@ pub(crate) mod tests {
             now: "2026-12-10T15:12:03Z".parse().unwrap(),
             scroll,
             home: None,
+            selected: None,
+            notice: None,
         };
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
@@ -780,6 +1089,8 @@ pub(crate) mod tests {
             now: "2026-12-10T15:12:03Z".parse().unwrap(),
             scroll: 0,
             home: None,
+            selected: None,
+            notice: None,
         };
         let max = max_scroll(&v, Rect::new(0, 0, 60, 14));
         assert!(max > 0);
@@ -864,13 +1175,13 @@ pub(crate) mod tests {
         let (_d, mut app) = app_with(TWO_PLANS);
         assert_eq!(app.screen, Screen::Project);
         assert!(!press(&mut app, KeyCode::Char('p')));
-        assert_eq!((app.screen, app.selected), (Screen::Plans, 1));
+        assert_eq!((app.screen, app.cursor), (Screen::Plans, 1));
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.selected, 1, "clamped at the last plan");
+        assert_eq!(app.cursor, 1, "clamped at the last plan");
         press(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.selected, 0);
+        assert_eq!(app.cursor, 0);
         press(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.selected, 0, "clamped at the first plan");
+        assert_eq!(app.cursor, 0, "clamped at the first plan");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::PastPlan(0));
         let l = screen_lines(&app);
@@ -969,13 +1280,13 @@ pub(crate) mod tests {
         for _ in 0..3 {
             press(&mut app, KeyCode::Char('j'));
         }
-        assert!(app.rows[app.selected].missing);
+        assert!(app.rows[app.cursor].missing);
         press(&mut app, KeyCode::Char('f'));
         let left = registry::list(home.path());
         assert_eq!(left.len(), 3);
         assert!(!left.contains(&roots[0]), "D is forgotten");
         assert_eq!(app.rows.len(), 3);
-        assert!(app.selected < 3);
+        assert!(app.cursor < 3);
     }
 
     #[test]
@@ -1011,12 +1322,12 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.name, name);
         press(&mut app, KeyCode::Esc);
-        assert_eq!((app.screen, app.selected), (Screen::All, 2));
+        assert_eq!((app.screen, app.cursor), (Screen::All, 2));
         // [a] from a project starts on that project's row.
         press(&mut app, KeyCode::Char('k'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('a'));
-        assert_eq!(app.selected, 1);
+        assert_eq!(app.cursor, 1);
     }
 
     #[test]
@@ -1105,5 +1416,291 @@ pub(crate) mod tests {
         let id = |n| TaskId::top(n);
         assert!(del[&id(1)].committed && del[&id(1)].on_remote);
         assert!(del[&id(2)].committed && !del[&id(2)].on_remote);
+    }
+
+    // ---- selection, mouse, recall ----
+
+    const T: &str = "2026-01-01T10:00:0";
+    const SEL_LOG: &str = "# estado log v1\n\
+2026-01-01T10:00:00+00:00 NEW_TASK 1 \"alpha\"\n\
+2026-01-01T10:00:01+00:00 NEW_TASK 2 \"beta\"\n\
+2026-01-01T10:00:02+00:00 OPEN_QUESTION Q1 1 \"Keep it?\"\n\
+2026-01-01T10:00:03+00:00 OPEN_QUESTION Q2 2 \"Drop it?\"\n\
+2026-01-01T10:00:04+00:00 DECISION D1 Q2 2 \"chose beta\"\n";
+
+    fn append(d: &tempfile::TempDir, text: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".estado/log"))
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn log_text(d: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(d.path().join(".estado/log")).unwrap()
+    }
+
+    fn recalled(d: &tempfile::TempDir) -> usize {
+        log_text(d).matches("QUESTION_RECALLED").count()
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, 80, 20),
+        );
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind) {
+        app.mouse(
+            MouseEvent {
+                kind,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, 80, 20),
+        );
+    }
+
+    fn row_of(app: &App, needle: &str) -> u16 {
+        screen_lines(app)
+            .iter()
+            .position(|s| s.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?}")) as u16
+    }
+
+    fn q(n: u32) -> Target {
+        Target::Question(QId(n))
+    }
+    fn task(n: u32) -> Target {
+        Target::Task(TaskId::top(n))
+    }
+
+    #[test]
+    fn jk_visit_targets_only_and_stop_at_ends() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        assert_eq!(app.selected, None);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Char('j'));
+            seen.push(app.selected.unwrap());
+        }
+        assert_eq!(seen, [q(1), q(2), task(1), task(2), task(2), task(2)]);
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Up);
+        }
+        assert_eq!(app.selected, Some(q(1)), "stops at the first target");
+    }
+
+    #[test]
+    fn scroll_follows_selection() {
+        let (_d, mut app) = app_with(&many_tasks_log(30));
+        assert_eq!(app.scroll, 0);
+        for _ in 0..25 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert!(app.scroll > 0);
+        let l = screen_lines(&app);
+        assert!(l.iter().any(|s| s.contains("task number 24")), "{l:#?}");
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Char('k'));
+        }
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected, Some(q(1)));
+    }
+
+    #[test]
+    fn selected_line_is_highlighted() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let y = row_of(&app, "Keep it?");
+        let cell = &t.backend().buffer()[(3, y)];
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+        let other = &t.backend().buffer()[(3, row_of(&app, "Drop it?"))];
+        assert!(!other.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn click_activates_question_and_ignores_other_lines() {
+        let (d, mut app) = app_with(SEL_LOG);
+        for needle in [
+            "OPEN QUESTIONS",
+            "TASKS",
+            "DECISIONS",
+            "chose beta",
+            "[enter]",
+        ] {
+            let y = row_of(&app, needle);
+            click(&mut app, 4, y);
+            assert_eq!(app.selected, None, "{needle}");
+        }
+        let blank = screen_lines(&app)
+            .iter()
+            .position(|s| s.is_empty())
+            .unwrap() as u16;
+        click(&mut app, 4, blank);
+        click(&mut app, 4, 19);
+        click(&mut app, 200, 3);
+        click(&mut app, 4, 500);
+        assert_eq!((app.selected, recalled(&d)), (None, 0));
+        let y = row_of(&app, "Keep it?");
+        click(&mut app, 4, y);
+        assert_eq!(app.selected, Some(q(1)));
+        assert_eq!(recalled(&d), 1);
+        assert_eq!(app.notice.as_deref(), Some("Q1 sent to the agent"));
+        // A click on a task selects it and writes nothing.
+        let y = row_of(&app, "beta");
+        click(&mut app, 4, y);
+        assert_eq!((app.selected, recalled(&d)), (Some(task(2)), 1));
+    }
+
+    #[test]
+    fn wheel_moves_selection() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.selected, Some(q(2)));
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.selected, Some(q(1)));
+    }
+
+    #[test]
+    fn selection_survives_reload_that_shifts_lines() {
+        let (d, mut app) = app_with(SEL_LOG);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.selected, Some(task(2)));
+        let before = row_of(&app, "beta");
+        append(&d, &format!("{T}5+00:00 NEW_SUBTASK 1.1 \"inserted\"\n"));
+        assert!(app.poll_log());
+        assert_eq!(app.selected, Some(task(2)));
+        assert_eq!(row_of(&app, "beta"), before + 1);
+        // A click right after the shift lands on what is drawn now.
+        let y = row_of(&app, "inserted");
+        click(&mut app, 4, y);
+        assert_eq!(app.selected, Some(Target::Task("1.1".parse().unwrap())));
+    }
+
+    #[test]
+    fn vanished_selection_falls_back_to_nearest() {
+        let (d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(q(2)));
+        append(&d, &format!("{T}5+00:00 QUESTION_ANSWERED Q2 \"no\"\n"));
+        app.poll_log();
+        assert_eq!(app.selected, Some(task(1)), "the target now at its place");
+        // Everything gone: nothing selected, nothing panics.
+        append(&d, &format!("{T}6+00:00 CLEAN_TASKS \"fresh\"\n"));
+        app.poll_log();
+        assert_eq!(app.selected, None);
+        press(&mut app, KeyCode::Enter);
+        click(&mut app, 1, 1);
+    }
+
+    #[test]
+    fn enter_on_open_question_writes_one_recall() {
+        let (d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(recalled(&d), 1);
+        assert_eq!(app.notice.as_deref(), Some("Q1 sent to the agent"));
+        let l = screen_lines(&app);
+        assert!(find(&l, "Keep it?").contains('💬'), "{l:#?}");
+        assert!(!find(&l, "Drop it?").contains('💬'), "{l:#?}");
+        assert_eq!(l.last().unwrap(), "Q1 sent to the agent", "{l:#?}");
+        // Enter again: already pending, nothing more written.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(recalled(&d), 1);
+        // Delivered: the marker goes away.
+        append(&d, &format!("{T}9+00:00 QUESTION_DELIVERED Q1\n"));
+        app.poll_log();
+        press(&mut app, KeyCode::Char('j'));
+        let l = screen_lines(&app);
+        assert!(!l.iter().any(|s| s.contains('💬')), "{l:#?}");
+        assert!(find(&l, "[enter] open").contains("[t] timeline"), "{l:#?}");
+    }
+
+    #[test]
+    fn enter_on_question_answered_meanwhile_writes_nothing() {
+        let (d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        append(&d, &format!("{T}5+00:00 QUESTION_ANSWERED Q1 \"yes\"\n"));
+        let before = log_text(&d);
+        // The viewer has not reloaded yet: its screen still shows Q1 open.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(log_text(&d), before);
+        assert_eq!(app.notice.as_deref(), Some("Q1 is no longer open"));
+        let l = screen_lines(&app);
+        assert!(l.last().unwrap().contains("no longer open"), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains("Keep it?")), "{l:#?}");
+    }
+
+    #[test]
+    fn past_plan_questions_are_not_recallable() {
+        let (d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(q(1)));
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(log_text(&d), before);
+        assert!(app.notice.as_deref().unwrap().contains("older plan"));
+        let l = screen_lines(&app);
+        assert!(l.last().unwrap().contains("older plan"), "{l:#?}");
+        let y = row_of(&app, "Left open?");
+        click(&mut app, 4, y);
+        assert_eq!(log_text(&d), before);
+    }
+
+    #[test]
+    fn tasks_activate_without_effect_for_now() {
+        let (d, mut app) = app_with(SEL_LOG);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((log_text(&d), app.selected), (before, Some(task(1))));
+    }
+
+    #[test]
+    fn selection_resets_between_screens() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.selected, None);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.screen, Screen::Timeline(0));
+    }
+
+    #[test]
+    fn tiny_terminal_clicks_and_keys_do_not_panic() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        let tiny = Rect::new(0, 0, 3, 2);
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), tiny);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tiny);
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, 0, 0),
+        );
     }
 }
