@@ -1,0 +1,228 @@
+//! `estado hook AGENT EVENT`: silent, fast, never failing glue for agent hooks.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use crate::event::Event;
+use crate::status::{self, StatusOpts};
+use crate::store::Store;
+use crate::{git, project, registry};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Antigravity => "antigravity",
+        }
+    }
+}
+
+impl FromStr for Agent {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "claude" => Ok(Agent::Claude),
+            "codex" => Ok(Agent::Codex),
+            "antigravity" => Ok(Agent::Antigravity),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    SessionStart,
+    Prompt,
+    Stop,
+}
+
+impl FromStr for HookEvent {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "session-start" => Ok(HookEvent::SessionStart),
+            "prompt" => Ok(HookEvent::Prompt),
+            "stop" => Ok(HookEvent::Stop),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HookInput {
+    pub session_id: Option<String>,
+    pub cwd: PathBuf,
+    pub continuing: bool,
+}
+
+fn first_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let continuing = ["stop_hook_active", "continuationActive"]
+        .iter()
+        .any(|k| v.get(*k).and_then(|x| x.as_bool()) == Some(true));
+    HookInput {
+        session_id: first_str(
+            &v,
+            &[
+                "session_id",
+                "sessionId",
+                "conversation_id",
+                "conversationId",
+            ],
+        ),
+        cwd: first_str(&v, &["cwd", "workspace", "workingDirectory"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fallback_cwd.to_path_buf()),
+        continuing,
+    }
+}
+
+pub fn session_start_json(agent: Agent, context: &str) -> String {
+    let v = match agent {
+        Agent::Claude | Agent::Codex => serde_json::json!({
+            "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}
+        }),
+        Agent::Antigravity => serde_json::json!({
+            "injectSteps": [{"systemMessage": {"systemMessage": context}}]
+        }),
+    };
+    v.to_string()
+}
+
+pub fn stop_json(agent: Agent, reason: &str) -> String {
+    let decision = match agent {
+        Agent::Claude | Agent::Codex => "block",
+        Agent::Antigravity => "continue",
+    };
+    serde_json::json!({"decision": decision, "reason": reason}).to_string()
+}
+
+const STOP_REASON: &str = "estado: you changed files this turn but logged nothing — log progress (estado progress/done/ask …), then finish.";
+const ACTIVE_WINDOW_SECS: i64 = 600;
+
+fn turn_file(root: &Path, session_id: Option<&str>) -> PathBuf {
+    let name = match session_id {
+        Some(id) if !id.is_empty() => id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+        _ => "default".to_string(),
+    };
+    root.join(project::DIR).join("turn").join(name)
+}
+
+fn log_len(store: &Store) -> u64 {
+    std::fs::metadata(store.log_path()).map_or(0, |m| m.len())
+}
+
+pub fn run(
+    agent: Agent,
+    event: HookEvent,
+    input: &HookInput,
+    home: Option<&Path>,
+    now: &jiff::ZonedDateTime,
+) -> Option<String> {
+    let root = project::find_root(&input.cwd, home)?;
+    let store = Store::new(root.clone());
+    if event == HookEvent::Stop {
+        return stop(agent, input, &root, &store);
+    }
+
+    // Warning first: it must look at the log before this session is appended.
+    let mut warning = None;
+    if event == HookEvent::SessionStart
+        && let Ok(board) = store.board()
+        && let Some(last) = board.current().sessions.last()
+        && Some(&last.id) != input.session_id.as_ref()
+        && let Some(at) = board.last_at
+        && now.timestamp().as_second() - at.as_second() <= ACTIVE_WINDOW_SECS
+    {
+        let short: String = last.id.chars().take(8).collect();
+        warning = Some(format!(
+            "WARNING another session ({} {short}…) looks active here; estado supports one main session per project.",
+            last.agent
+        ));
+    }
+
+    if let Some(id) = &input.session_id {
+        let _ = store.transact_at(now, |b| {
+            let known = b.current().sessions.iter().any(|s| &s.id == id);
+            let ev = Event::Session {
+                agent: agent.name().to_string(),
+                id: id.clone(),
+                folder: Some(input.cwd.display().to_string()),
+            };
+            if known {
+                Err(crate::store::CmdError::Usage("known".into()))
+            } else {
+                Ok((ev, ()))
+            }
+        });
+    }
+    if let Some(h) = home {
+        let _ = registry::add(h, &root);
+    }
+
+    match event {
+        HookEvent::SessionStart => {
+            let board = store.board().ok()?;
+            let opts = StatusOpts {
+                full: false,
+                now: now.timestamp(),
+                home: home.map(Path::to_path_buf),
+                git_repo: git::is_repo(&root),
+            };
+            let mut ctx = status::render(&board, &project::name(&root), &opts);
+            if let Some(w) = warning {
+                ctx = format!("{w}\n{ctx}");
+            }
+            Some(session_start_json(agent, &ctx))
+        }
+        HookEvent::Prompt => {
+            let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
+            let path = turn_file(&root, input.session_id.as_deref());
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
+            (agent == Agent::Antigravity).then(|| "{}".to_string())
+        }
+        HookEvent::Stop => None,
+    }
+}
+
+fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<String> {
+    if input.continuing {
+        return None;
+    }
+    let text = std::fs::read_to_string(turn_file(root, input.session_id.as_deref())).ok()?;
+    let (len, fp) = text.trim().split_once(' ')?;
+    if log_len(store) > len.parse::<u64>().ok()? || fp == "-" {
+        return None;
+    }
+    if git::turn_fingerprint(&input.cwd).is_none_or(|now| now == fp) {
+        return None;
+    }
+    Some(stop_json(agent, STOP_REASON))
+}

@@ -1,7 +1,7 @@
 use clap::Parser;
 use estado::cli::{Cli, Cmd};
 use estado::store::{CmdError, Store};
-use estado::{clock, commands, git, import, project, registry, status};
+use estado::{clock, commands, git, hook, import, project, registry, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,7 +24,11 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target);
         }
-        Some(c @ (Cmd::All | Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
+        Some(Cmd::Hook { agent, event }) => {
+            run_hook(agent, event);
+            return Ok(());
+        }
+        Some(c @ (Cmd::All | Cmd::Install(_) | Cmd::Uninstall(_))) => {
             let verb = format!("{c:?}");
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
@@ -98,4 +102,34 @@ fn init(target: &Path) -> Result<(), CmdError> {
         eprintln!("warning: could not register project: {e}");
     }
     Ok(())
+}
+
+/// Never fails: unknown names, bad input, panics and I/O errors all end silently.
+fn run_hook(agent: &str, event: &str) {
+    use std::io::{Read, Write};
+    let (Ok(agent), Ok(event)) = (
+        agent.parse::<hook::Agent>(),
+        event.parse::<hook::HookEvent>(),
+    ) else {
+        return;
+    };
+    let mut raw = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut raw);
+    let stdin = String::from_utf8_lossy(&raw).into_owned();
+    let out = std::panic::catch_unwind(|| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let input = hook::parse_input(&stdin, &cwd);
+        hook::run(
+            agent,
+            event,
+            &input,
+            registry::home().as_deref(),
+            &clock::now(),
+        )
+    });
+    if let Ok(Some(text)) = out {
+        let mut so = std::io::stdout();
+        let _ = so.write_all(text.as_bytes());
+        let _ = so.flush();
+    }
 }

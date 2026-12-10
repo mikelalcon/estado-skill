@@ -1,0 +1,314 @@
+mod common;
+use common::*;
+use std::path::Path;
+
+/// Run `estado hook` with stdin; returns (exit code, stdout). `now` overrides ESTADO_NOW.
+fn hook_at(
+    dir: &Path,
+    home: &Path,
+    agent: &str,
+    event: &str,
+    stdin: &str,
+    now: &str,
+    path: Option<&str>,
+) -> (i32, String) {
+    let mut c = estado(dir, home);
+    c.env("ESTADO_NOW", now);
+    if let Some(p) = path {
+        c.env("PATH", p);
+    }
+    let o = c
+        .args(["hook", agent, event])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8(o.stdout).unwrap(),
+    )
+}
+
+fn hook(dir: &Path, home: &Path, agent: &str, event: &str, stdin: &str) -> (i32, String) {
+    hook_at(dir, home, agent, event, stdin, "2026-12-10T15:12:03Z", None)
+}
+
+fn json(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("bad json {s:?}: {e}"))
+}
+
+fn sessions(root: &Path) -> Vec<String> {
+    log(root)
+        .into_iter()
+        .filter(|l| l.contains(" SESSION "))
+        .collect()
+}
+
+#[test]
+fn silent_without_project() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let dir = base.join("plain");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for stdin in [r#"{"session_id":"s1"}"#, "garbage", ""] {
+        for ev in ["session-start", "prompt", "stop"] {
+            assert_eq!(hook(&dir, &home, "claude", ev, stdin), (0, String::new()));
+            assert_eq!(
+                hook_at(
+                    &dir,
+                    &home,
+                    "claude",
+                    ev,
+                    stdin,
+                    "2026-12-10T15:12:03Z",
+                    Some("")
+                ),
+                (0, String::new())
+            );
+        }
+    }
+    assert_eq!(
+        hook(&dir, &home, "antigravity", "prompt", "{}"),
+        (0, String::new())
+    );
+}
+
+#[test]
+fn unknown_agent_or_event_exits_zero_silently() {
+    let (_d, root, home) = project();
+    assert_eq!(
+        hook(&root, &home, "nope", "prompt", "{}"),
+        (0, String::new())
+    );
+    assert_eq!(
+        hook(&root, &home, "claude", "nope", "{}"),
+        (0, String::new())
+    );
+}
+
+#[test]
+fn claude_session_start_injects_status_and_records_session() {
+    let (_d, root, home) = project();
+    let stdin = format!(
+        r#"{{"session_id":"s1","cwd":"{}","source":"startup"}}"#,
+        root.display()
+    );
+    let (code, out) = hook(&root, &home, "claude", "session-start", &stdin);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .starts_with("estado · ")
+    );
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} SESSION claude s1 \"{}\"", root.display())
+    );
+    hook(&root, &home, "claude", "session-start", &stdin);
+    assert_eq!(sessions(&root).len(), 1);
+    let reg = std::fs::read_to_string(home.join(".estado/projects")).unwrap();
+    assert!(reg.contains(root.to_str().unwrap()), "{reg}");
+}
+
+#[test]
+fn codex_and_antigravity_session_start_shapes() {
+    let (_d, root, home) = project();
+    let stdin = format!(r#"{{"session_id":"c1","cwd":"{}"}}"#, root.display());
+    let (_, out) = hook(&root, &home, "codex", "session-start", &stdin);
+    let v = json(&out);
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .starts_with("estado · ")
+    );
+    let (_d2, root, home) = project(); // a second session here would trigger the warning
+    let stdin = format!(
+        r#"{{"conversationId":"a1","workspace":"{}"}}"#,
+        root.display()
+    );
+    let (_, out) = hook(&root, &home, "antigravity", "session-start", &stdin);
+    let v = json(&out);
+    assert!(
+        v["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .starts_with("estado · ")
+    );
+    assert!(
+        sessions(&root)
+            .iter()
+            .any(|l| l.contains("SESSION antigravity a1"))
+    );
+}
+
+#[test]
+fn second_session_warning() {
+    let (_d, root, home) = project();
+    let s = |id: &str| format!(r#"{{"session_id":"{id}","cwd":"{}"}}"#, root.display());
+    let at =
+        |id: &str, now: &str| hook_at(&root, &home, "claude", "session-start", &s(id), now, None).1;
+    // The init event is stamped 15:12:03; use a fresh project clock via ESTADO_NOW for the first session.
+    at("s1", "2026-12-10T15:00:00Z");
+    let out = at("s2", "2026-12-10T15:05:00Z");
+    let ctx = json(&out)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ctx.contains("another session (claude s1"), "{ctx}");
+    assert!(ctx.starts_with("WARNING another session"), "{ctx}");
+
+    let (_d2, root2, home2) = project();
+    let s = |id: &str| format!(r#"{{"session_id":"{id}","cwd":"{}"}}"#, root2.display());
+    hook_at(
+        &root2,
+        &home2,
+        "claude",
+        "session-start",
+        &s("s1"),
+        "2026-12-10T15:00:00Z",
+        None,
+    );
+    let out = hook_at(
+        &root2,
+        &home2,
+        "claude",
+        "session-start",
+        &s("s2"),
+        "2026-12-10T15:20:00Z",
+        None,
+    )
+    .1;
+    assert!(!out.contains("another session"), "{out}");
+}
+
+#[test]
+fn prompt_records_session_midway() {
+    let (_d, root, home) = project();
+    let stdin = format!(r#"{{"session_id":"s9","cwd":"{}"}}"#, root.display());
+    assert_eq!(
+        hook(&root, &home, "claude", "prompt", &stdin),
+        (0, String::new())
+    );
+    assert!(sessions(&root)[0].contains("SESSION claude s9"));
+    assert_eq!(
+        hook(&root, &home, "antigravity", "prompt", &stdin),
+        (0, "{}".to_string())
+    );
+}
+
+fn git_project() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (d, root, home) = project();
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    (d, root, home)
+}
+
+fn stdin_for(root: &Path, extra: &str) -> String {
+    format!(r#"{{"session_id":"s1","cwd":"{}"{extra}}}"#, root.display())
+}
+
+#[test]
+fn stop_nudges_once_when_files_changed_without_logging() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    let (code, out) = hook(
+        &root,
+        &home,
+        "claude",
+        "stop",
+        &stdin_for(&root, r#","stop_hook_active":false"#),
+    );
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["decision"], "block");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("you changed files this turn but logged nothing")
+    );
+    let (_, out) = hook(
+        &root,
+        &home,
+        "claude",
+        "stop",
+        &stdin_for(&root, r#","stop_hook_active":true"#),
+    );
+    assert_eq!(out, "");
+}
+
+#[test]
+fn stop_quiet_when_logged_or_unchanged() {
+    if !have_git() {
+        return;
+    }
+    // A: logged
+    let (_d, root, home) = git_project();
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    ok(&root, &home, &["add", "x"]);
+    assert_eq!(
+        hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1,
+        ""
+    );
+    // B: unchanged
+    let (_d, root, home) = git_project();
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    assert_eq!(
+        hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1,
+        ""
+    );
+    // C: non-git
+    let (_d, root, home) = project();
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("b.txt"), "x").unwrap();
+    assert_eq!(
+        hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1,
+        ""
+    );
+    // D: no turn file
+    let (_d, root, home) = git_project();
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_eq!(
+        hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1,
+        ""
+    );
+}
+
+#[test]
+fn antigravity_stop_shape() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    let s = |extra: &str| {
+        format!(
+            r#"{{"conversationId":"s1","workspace":"{}"{extra}}}"#,
+            root.display()
+        )
+    };
+    hook(&root, &home, "antigravity", "prompt", &s(""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    let (_, out) = hook(&root, &home, "antigravity", "stop", &s(""));
+    assert_eq!(json(&out)["decision"], "continue");
+    let (_, out) = hook(
+        &root,
+        &home,
+        "antigravity",
+        "stop",
+        &s(r#","continuationActive":true"#),
+    );
+    assert_eq!(out, "");
+}

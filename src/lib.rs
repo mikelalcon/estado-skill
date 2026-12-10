@@ -4,6 +4,7 @@ pub mod commands;
 pub mod event;
 pub mod format;
 pub mod git;
+pub mod hook;
 pub mod ids;
 pub mod import;
 pub mod project;
