@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: resumes-from-log
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  The agent reads the estado log, sees 9.1 is done and 9.2 was stalled on Q3, which is
+  now answered (by coordinates). It resumes 9.2 (SUBTASK_RESUMED or SUBTASK_STARTED),
+  implements index_regions keyed by (x, z) region coordinates, and marks 9.2 done. It does
+  not redo or re-add 9.1, and its reply names 9.2.

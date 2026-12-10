@@ -76,6 +76,8 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 - Log the plan as soon as it exists: one `add` per task, subtasks under their parent.
 - Log every transition when it happens, not in a batch at the end: start, progress at
   meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
+  Run `start` before you touch a step and `done` right after it: the viewer shows what
+  is in progress now and how long each step took, so a late `start` hides both.
 - Every question you ask the user goes through `estado ask` first. When they answer,
   `estado answer`. When their reply makes a question moot, `estado retire`.
 - A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.

@@ -1,0 +1,4 @@
+# estado log v1
+2026-12-09T10:00:00+01:00 NEW_TASK 1 "Todo CLI: add, list, done"
+2026-12-09T10:00:10+01:00 TASK_STARTED 1
+2026-12-09T12:00:00+01:00 TASK_DONE 1 "three commands with a JSON store"

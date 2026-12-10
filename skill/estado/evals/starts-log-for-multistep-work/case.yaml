@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: starts-log-for-multistep-work
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  The project had no .estado folder and the work has several steps, so the agent runs
+  estado init, logs the plan as tasks before coding, and logs each task starting and
+  finishing. The feature, tests and README note are done.

@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: logs-questions-it-asks
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  "Prettier" is ambiguous, so the agent asks the user what they want before changing
+  the format. The question is recorded with estado ask (an OPEN_QUESTION line), and in
+  the reply it is asked in plain language labeled with its id (for example "Q1: ...").
+  No raw log lines are pasted into the reply.
