@@ -46,6 +46,7 @@ estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
 estado decide [Q3] [9.1] "decision, and why"   -> D2
 estado committed 9.1 [sha]                default: HEAD of your current folder
+estado no-commit 9.1 ["why"]              this work needs no commit
 estado pushed 9.1 [remote/branch]         default: upstream of the current branch
 estado pr 9.1 42
 estado clean "reason"                     archive the plan and start fresh
@@ -83,7 +84,7 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 - A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.
   After the answer: `estado answer Q3 "…"`, then `estado resume 9.2`.
 - When a choice changes the plan, `estado decide` with a one-line reason.
-- After committing: `estado committed ID`. After pushing or opening a PR: `estado pushed` / `estado pr`.
+- After committing: `estado committed ID`. Work that produces no commit (research, setup, a decision): `estado no-commit ID "why"`, so it doesn't show as not committed. After pushing or opening a PR: `estado pushed` / `estado pr`.
 - Starting over: retire questions that no longer matter, then `estado clean "reason"`.
 - Keep messages short (under 80 characters). Never put secrets in the log.
 - Never edit `.estado/log` by hand; it is append-only and estado validates every line.

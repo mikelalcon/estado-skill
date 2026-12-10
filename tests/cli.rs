@@ -86,6 +86,9 @@ fn errors_exit_2_and_write_nothing() {
     for a in fails {
         estado(&root, &home).args(*a).assert().code(2);
     }
+    for a in [["no-commit", "99"], ["no-commit", "Q1"]] {
+        estado(&root, &home).args(a).assert().code(2);
+    }
     ok(&root, &home, &["add", "t"]);
     ok(&root, &home, &["add", "1", "s"]);
     ok(&root, &home, &["ask", "q?"]);

@@ -106,6 +106,25 @@ fn uncommitted_done_listed_in_git_repo() {
 }
 
 #[test]
+fn no_commit_task_is_not_listed_as_uncommitted() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = project();
+    git(&root, &["init"]);
+    ok(&root, &home, &["add", "a"]);
+    ok(&root, &home, &["add", "b"]);
+    ok(&root, &home, &["done", "1"]);
+    ok(&root, &home, &["done", "2"]);
+    assert_eq!(
+        ok(&root, &home, &["no-commit", "1", "research"]),
+        "1 NO_COMMIT"
+    );
+    let out = ok(&root, &home, &["status"]);
+    assert!(out.lines().any(|l| l == "NOT_COMMITTED 2"), "{out}");
+}
+
+#[test]
 fn status_without_project_exits_2() {
     let d = tempfile::tempdir().unwrap();
     let base = d.path().canonicalize().unwrap();

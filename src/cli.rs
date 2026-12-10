@@ -95,6 +95,12 @@ pub enum Cmd {
         id: TaskId,
         sha: Option<String>,
     },
+    /// This work needs no commit (research, setup, a decision)
+    NoCommit {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
+    },
     /// Default target: upstream of the current branch
     Pushed {
         id: TaskId,

@@ -57,6 +57,10 @@ pub enum Event {
         id: TaskId,
         sha: String,
     },
+    NoCommit {
+        id: TaskId,
+        reason: Option<String>,
+    },
     Pushed {
         id: TaskId,
         target: String,
@@ -125,6 +129,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "DELETE_SUBTASK",
     "TASK_COMMITTED",
     "SUBTASK_COMMITTED",
+    "TASK_NO_COMMIT",
+    "SUBTASK_NO_COMMIT",
     "TASK_PUSHED",
     "SUBTASK_PUSHED",
     "TASK_PR",
@@ -169,6 +175,7 @@ impl Event {
             Event::Fail { id, .. } => pick(id, "TASK_FAILED", "SUBTASK_FAILED"),
             Event::Cancel { id, .. } => pick(id, "TASK_CANCELLED", "SUBTASK_CANCELLED"),
             Event::Committed { id, .. } => pick(id, "TASK_COMMITTED", "SUBTASK_COMMITTED"),
+            Event::NoCommit { id, .. } => pick(id, "TASK_NO_COMMIT", "SUBTASK_NO_COMMIT"),
             Event::Pushed { id, .. } => pick(id, "TASK_PUSHED", "SUBTASK_PUSHED"),
             Event::Pr { id, .. } => pick(id, "TASK_PR", "SUBTASK_PR"),
             Event::Clean { .. } => "CLEAN_TASKS",
@@ -210,7 +217,7 @@ impl Event {
                 opt_text(&mut v, o);
                 v
             }
-            Event::Delete { id, reason } => {
+            Event::Delete { id, reason } | Event::NoCommit { id, reason } => {
                 let mut v = vec![word(id)];
                 opt_text(&mut v, reason);
                 v
@@ -317,6 +324,10 @@ impl Event {
             "TASK_COMMITTED" => Event::Committed {
                 id: a.id()?,
                 sha: a.word()?,
+            },
+            "TASK_NO_COMMIT" => Event::NoCommit {
+                id: a.id()?,
+                reason: a.opt_text(),
             },
             "TASK_PUSHED" => Event::Pushed {
                 id: a.id()?,

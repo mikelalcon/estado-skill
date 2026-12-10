@@ -183,7 +183,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     if opts.git_repo {
         let ids: Vec<String> = tasks
             .iter()
-            .filter(|t| t.status == Status::Done && t.commits.is_empty() && plan.is_leaf(t))
+            .filter(|t| plan.needs_commit(t))
             .map(|t| t.id.to_string())
             .collect();
         if !ids.is_empty() {

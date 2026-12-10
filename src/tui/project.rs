@@ -128,7 +128,7 @@ fn task_right(plan: &Plan, t: &Task, v: &ProjectView) -> String {
     if let Some(pr) = &d.pr {
         parts.push(format!("🔀#{pr}"));
     }
-    if t.status == Status::Done && v.git_repo && t.commits.is_empty() && plan.is_leaf(t) {
+    if v.git_repo && plan.needs_commit(t) {
         parts.push("uncommitted".into());
     }
     if t.status == Status::Stalled {

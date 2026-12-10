@@ -122,6 +122,7 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
         Event::Rename { id, .. }
         | Event::Delete { id, .. }
         | Event::Committed { id, .. }
+        | Event::NoCommit { id, .. }
         | Event::Pushed { id, .. }
         | Event::Pr { id, .. } => {
             live(plan, *id)?;
@@ -265,6 +266,10 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 sha: sha.clone(),
             })
         }
+        Cmd::NoCommit { id, reason } => transition(store, *id, "NO_COMMIT", |id| Event::NoCommit {
+            id,
+            reason: reason.clone(),
+        }),
         Cmd::Pushed { id, target } => {
             let target = match target {
                 Some(t) => word("target", t)?,

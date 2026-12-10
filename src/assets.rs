@@ -39,6 +39,7 @@ mod tests {
             "estado retire",
             "estado decide",
             "estado committed",
+            "estado no-commit",
             "estado pushed",
             "estado pr",
             "estado clean",

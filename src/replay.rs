@@ -29,6 +29,7 @@ pub struct Task {
     pub stall: Option<Stall>,
     pub deleted: bool,
     pub commits: Vec<String>,
+    pub no_commit: bool,
     pub pushed: Option<String>,
     pub pr: Option<String>,
     pub created: Ts,
@@ -189,6 +190,11 @@ impl Plan {
         }
     }
 
+    /// A finished leaf with no commit that was not marked as needing none.
+    pub fn needs_commit(&self, t: &Task) -> bool {
+        t.status == Status::Done && t.commits.is_empty() && !t.no_commit && self.is_leaf(t)
+    }
+
     /// (done, total) over leaves. Deleted tasks are ignored.
     pub fn counts(&self) -> (usize, usize) {
         let mut done = 0;
@@ -283,6 +289,7 @@ impl Plan {
                             stall: None,
                             deleted: false,
                             commits: vec![],
+                            no_commit: false,
                             pushed: None,
                             pr: None,
                             created: at,
@@ -327,6 +334,7 @@ impl Plan {
             Event::Committed { id, sha } => {
                 self.with_task(*id, at, |t| t.commits.push(sha.clone()))
             }
+            Event::NoCommit { id, .. } => self.with_task(*id, at, |t| t.no_commit = true),
             Event::Pushed { id, target } => {
                 self.with_task(*id, at, |t| t.pushed = Some(target.clone()))
             }
@@ -877,6 +885,11 @@ mod tests {
                     id,
                     sha: "a1b2c3d".into(),
                 },
+                Event::NoCommit { id, reason: None },
+                Event::NoCommit {
+                    id,
+                    reason: Some("r".into()),
+                },
                 Event::Pushed {
                     id,
                     target: "origin/main".into(),
@@ -894,6 +907,42 @@ mod tests {
         match parse_line(line) {
             LogLine::Entry(e) => e,
             other => panic!("not an entry: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn needs_commit_rules() {
+        let b = board(&log![
+            r#"NEW_TASK 1 "a""#,
+            "TASK_DONE 1",
+            r#"NEW_TASK 2 "b""#,
+            "TASK_DONE 2",
+            r#"TASK_NO_COMMIT 2 "research""#,
+            r#"NEW_TASK 3 "c""#,
+            "TASK_DONE 3",
+            "TASK_COMMITTED 3 abc1234",
+            r#"NEW_TASK 4 "p""#,
+            r#"NEW_SUBTASK 4.1 "s""#,
+            "TASK_DONE 4",
+        ]);
+        let p = b.current();
+        assert!(p.needs_commit(p.task(id("1")).unwrap()));
+        assert!(!p.needs_commit(p.task(id("2")).unwrap()));
+        assert!(!p.needs_commit(p.task(id("3")).unwrap()));
+        assert!(!p.needs_commit(p.task(id("4")).unwrap()));
+    }
+
+    #[test]
+    fn no_commit_lines_parse() {
+        for (l, name) in [
+            (r#"TASK_NO_COMMIT 7 "r""#, "TASK_NO_COMMIT"),
+            ("TASK_NO_COMMIT 7", "TASK_NO_COMMIT"),
+            (r#"SUBTASK_NO_COMMIT 9.1 "r""#, "SUBTASK_NO_COMMIT"),
+        ] {
+            let ev = Event::from_entry(&entry(&format!("2026-12-10T15:00:00+01:00 {l}"))).unwrap();
+            assert_eq!(ev.name(), name);
+            let line = render_entry("", ev.name(), &ev.args());
+            assert_eq!(line.trim_start(), l);
         }
     }
 

@@ -47,6 +47,7 @@ spellings alike. `[x]` marks an optional argument.
 | `TASK_CANCELLED`, `SUBTASK_CANCELLED` | id "reason" | becomes CANCELLED (decided not to do it) |
 | `DELETE_TASK`, `DELETE_SUBTASK` | id ["reason"] | created by mistake: hidden from the board, kept in the timeline |
 | `TASK_COMMITTED`, `SUBTASK_COMMITTED` | id sha | work is in a local commit (can repeat) |
+| `TASK_NO_COMMIT`, `SUBTASK_NO_COMMIT` | id ["reason"] | this work needs no commit (research, setup, a decision) |
 | `TASK_PUSHED`, `SUBTASK_PUSHED` | id remote/branch | work is pushed |
 | `TASK_PR`, `SUBTASK_PR` | id number-or-url | work has a PR |
 | `CLEAN_TASKS` | ["reason"] | start a new plan; the current plan is archived |

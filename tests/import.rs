@@ -16,6 +16,22 @@ fn run_import(
 }
 
 #[test]
+fn import_accepts_no_commit() {
+    let (_d, root, home) = project();
+    run_import(
+        &root,
+        &home,
+        "# estado log v1\n2026-12-01T09:00:00+00:00 NEW_TASK 1 \"A\"\nTASK_NO_COMMIT 1 \"r\"\n",
+    )
+    .success();
+    assert!(
+        log(&root)
+            .iter()
+            .any(|l| l.ends_with("TASK_NO_COMMIT 1 \"r\""))
+    );
+}
+
+#[test]
 fn import_backfills_with_given_times() {
     let (_d, root, home) = project();
     let out = run_import(&root, &home, FILE).success();
