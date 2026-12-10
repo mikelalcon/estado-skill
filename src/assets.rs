@@ -45,10 +45,29 @@ mod tests {
             "estado clean",
             "estado status",
             "estado import",
+            "estado wait",
         ] {
             assert!(SKILL_MD.contains(v), "{v}");
         }
         assert!(SKILL_MD.lines().count() < 160);
+    }
+
+    #[test]
+    fn wait_section_is_limited_to_the_agent_the_hook_names() {
+        let at = SKILL_MD
+            .find("## Questions the user recalls from the viewer")
+            .expect("section");
+        let rest = &SKILL_MD[at..];
+        let section = &rest[..rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3)];
+        assert!(
+            section.contains("session-start summary tells you to keep `estado wait` running"),
+            "{section}"
+        );
+        assert!(
+            section.contains("Other agents: don't run `estado wait`"),
+            "{section}"
+        );
+        assert!(section.contains("never in subagents"), "{section}");
     }
 
     #[test]

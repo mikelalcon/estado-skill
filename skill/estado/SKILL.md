@@ -52,6 +52,7 @@ estado pr 9.1 42
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status                             compact summary; --full for everything
+estado wait                               background only, see "Questions the user recalls"
 ```
 
 Use literal arguments only: no `$(...)`, pipes, redirects or `&&` chains. That keeps
@@ -90,10 +91,15 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 - Never edit `.estado/log` by hand; it is append-only and estado validates every line.
 
 ## Questions the user recalls from the viewer
-In the main session (never in subagents), keep `estado wait` running in the background
-(Bash with `run_in_background`). When it ends, do what it printed, then start it again.
+The user can click an open question in the viewer to have you ask it again. Only if your
+session-start summary tells you to keep `estado wait` running (Claude Code), and only in
+the main session (never in subagents): keep it running in the background (Bash with
+`run_in_background`). When it ends, do what it printed, then start it again. If it fails,
+tell the user once and don't restart it; if it says it's already running, leave it.
 What it prints is a question to put to the user again: ask it in plain words, labeled
 with its id (Q3), and when the user answers, `estado answer` as usual.
+Other agents: don't run `estado wait`; a recalled question arrives with the user's next
+message, in the same form. `estado status` marks a recalled question as RECALLED until then.
 
 ## Talking to the user
 
