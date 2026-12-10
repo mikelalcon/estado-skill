@@ -519,6 +519,7 @@ fn prompt_delivers_a_recalled_question_once() {
         assert_eq!(delivered(&root), 1);
         let (_, again) = hook(&root, &home, agent, "prompt", &stdin);
         assert_eq!(again, "");
+        assert_no_icons(&out);
         assert_eq!(delivered(&root), 1);
     }
     let (_d, root, home) = recalled_project();
@@ -529,6 +530,14 @@ fn prompt_delivers_a_recalled_question_once() {
         Q1_LINE
     );
     assert_eq!(delivered(&root), 1);
+    // A second Antigravity prompt has nothing to say, but must still answer.
+    assert_eq!(hook(&root, &home, "antigravity", "prompt", &stdin).1, "{}");
+}
+
+fn assert_no_icons(text: &str) {
+    for g in estado::tui::glyphs::GLYPHS {
+        assert!(!text.contains(g), "icon {g} in {text:?}");
+    }
 }
 
 #[test]
@@ -539,8 +548,121 @@ fn session_start_delivers_and_only_claude_mentions_wait() {
         let (code, out) = hook(&root, &home, agent, "session-start", &stdin);
         assert_eq!(code, 0);
         assert!(out.contains("The user clicked Q1"), "{agent}: {out}");
+        assert_no_icons(&out);
+        // Delivered first, then rendered: the summary does not still say RECALLED.
+        assert!(!out.contains("RECALLED"), "{agent}: {out}");
         assert_eq!(delivered(&root), 1);
-        let has_wait = out.contains("estado wait") && out.contains("run_in_background");
+        let has_wait = out.contains("wait` running") && out.contains("run_in_background");
         assert_eq!(has_wait, agent == "claude", "{agent}: {out}");
     }
+}
+
+fn start_stdin(root: &Path, source: &str) -> String {
+    format!(
+        r#"{{"session_id":"s1","cwd":"{}","source":"{source}"}}"#,
+        root.display()
+    )
+}
+
+#[test]
+fn claude_hint_says_what_to_do_when_wait_fails_or_is_running() {
+    let (_d, root, home) = project();
+    let (_, out) = hook(
+        &root,
+        &home,
+        "claude",
+        "session-start",
+        &start_stdin(&root, "startup"),
+    );
+    let ctx = json(&out)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        ctx.contains(&format!("`estado -C {} wait`", root.display())),
+        "{ctx}"
+    );
+    assert!(
+        ctx.contains("If it fails, tell the user once and don't restart it."),
+        "{ctx}"
+    );
+    assert!(
+        ctx.contains("If it says it's already running, leave it."),
+        "{ctx}"
+    );
+    assert!(!ctx.contains("probably still running"), "{ctx}");
+    let (_, out) = hook(
+        &root,
+        &home,
+        "claude",
+        "session-start",
+        &start_stdin(&root, "compact"),
+    );
+    assert!(out.contains("probably still running"), "{out}");
+}
+
+#[test]
+fn a_recall_without_a_live_session_does_not_make_the_next_session_warn() {
+    let (_d, root, home) = project();
+    let at = |id: &str, now: &str| {
+        let stdin = format!(r#"{{"session_id":"{id}","cwd":"{}"}}"#, root.display());
+        hook_at(&root, &home, "claude", "session-start", &stdin, now, None).1
+    };
+    for args in [
+        vec!["add", "Region index"],
+        vec!["ask", "1", "zstd or lz4?"],
+    ] {
+        estado(&root, &home)
+            .env("ESTADO_NOW", "2026-12-10T09:00:00Z")
+            .args(args)
+            .assert()
+            .success();
+    }
+    at("sA", "2026-12-10T09:00:00Z");
+    // A viewer click at 15:12:03 (ok's clock) is not agent activity.
+    ok(&root, &home, &["recall", "Q1"]);
+    let status = ok(&root, &home, &["status"]);
+    let last = status.lines().find(|l| l.starts_with("LAST")).unwrap_or("");
+    assert!(!last.contains("RECALLED"), "{last}");
+    let out = at("sB", "2026-12-10T15:14:03Z");
+    assert!(!out.contains("another session"), "{out}");
+}
+
+#[test]
+fn recall_lines_mid_turn_do_not_suppress_the_stop_nudge() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    ok(&root, &home, &["add", "Region index"]);
+    ok(&root, &home, &["ask", "1", "zstd or lz4?"]);
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    ok(&root, &home, &["recall", "Q1"]);
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_eq!(
+        json(&hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1)["decision"],
+        "block"
+    );
+}
+
+#[test]
+fn prompt_hook_with_nothing_to_write_does_not_take_the_lock() {
+    let (_d, root, home) = project();
+    let stdin = stdin_for(&root, "");
+    hook(&root, &home, "claude", "prompt", &stdin); // records the session
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".estado/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let t = std::time::Instant::now();
+    let (code, out) = hook(&root, &home, "claude", "prompt", &stdin);
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        t.elapsed()
+    );
 }

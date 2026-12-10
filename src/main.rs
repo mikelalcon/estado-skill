@@ -73,9 +73,16 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         return Ok(());
     }
     if let Cmd::Wait = cmd {
-        let lines = estado::recall::wait(&Store::new(root), std::time::Duration::from_secs(1))?;
-        for l in lines {
-            say!("{l}");
+        use estado::recall::Waited;
+        match estado::recall::wait(&Store::new(root), std::time::Duration::from_secs(1))? {
+            Waited::Delivered(lines) => {
+                for l in lines {
+                    say!("{l}");
+                }
+                say!("{}", estado::recall::RESTART);
+            }
+            Waited::AlreadyRunning => say!("{}", estado::recall::ALREADY_RUNNING),
+            Waited::Orphaned => {}
         }
         return Ok(());
     }

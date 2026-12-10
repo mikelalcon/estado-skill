@@ -87,6 +87,7 @@ fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
         .iter()
         .rev()
         .filter_map(|t| Some((t.at?, t.event.as_ref()?)))
+        .filter(|(_, ev)| !matches!(ev, Event::Recalled { .. } | Event::Delivered { .. }))
         .take(n)
         .map(|(at, ev)| format!("{} {}", stamp(at, now), describe(ev)))
         .collect()

@@ -462,6 +462,7 @@ dependencies = [
  "clap",
  "crossterm",
  "jiff",
+ "libc",
  "predicates",
  "ratatui",
  "serde_json",

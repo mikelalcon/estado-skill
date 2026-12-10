@@ -491,6 +491,65 @@ impl Drop for Waiter {
     }
 }
 
+/// A waiter under its own fake agent, shaped like Claude Code's: the agent
+/// (`sh`) runs a wrapper (`sh -c 'estado wait; true'`, which cannot exec the
+/// last command) that runs the waiter. `wrapper_pid` receives the wrapper's pid.
+/// The Waiter's child is the agent.
+fn spawn_session(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    wrapper_pid: &std::path::Path,
+) -> Waiter {
+    let c = estado(root, home);
+    let mut sc = std::process::Command::new("sh");
+    sc.current_dir(root)
+        .env("HOME", home)
+        .env("TZ", "UTC")
+        .env("ESTADO_NOW", "2026-12-10T15:12:03Z")
+        .env("E", c.get_program())
+        .env("P", wrapper_pid)
+        .arg("-c")
+        .arg(r#"sh -c '"$E" wait; true' & echo $! > "$P"; wait"#)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    Waiter(sc.spawn().unwrap())
+}
+
+/// The pid registered in `.estado/wait/<agent>`, once the waiter has started.
+fn registered_waiter(root: &std::path::Path, agent: u32) -> u32 {
+    let f = root.join(".estado/wait").join(agent.to_string());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(p) = fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return p;
+        }
+        assert!(std::time::Instant::now() < end, "waiter never registered");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// SIGKILL; a process that is already gone is fine.
+fn kill9(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn gone_within(pid: u32, secs: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        if !estado::proc::alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 fn spawn_wait(root: &std::path::Path, home: &std::path::Path) -> Waiter {
     let c = estado(root, home);
     let prog = c.get_program().to_owned();
@@ -545,6 +604,8 @@ fn wait_without_project_exits_2() {
     estado(&base, &home).arg("wait").assert().code(2);
 }
 
+const Q1_LINE: &str = "The user clicked Q1 in the estado viewer. Ask it again now, in plain words, and wait for the answer: Q1: \"zstd or lz4?\" (task 1 \"Region index\")";
+
 #[test]
 fn wait_prints_a_recalled_question_and_exits() {
     let (_d, root, home) = wait_project();
@@ -552,23 +613,32 @@ fn wait_prints_a_recalled_question_and_exits() {
     assert!(finished(&mut w, 1).is_none(), "wait must block");
     assert_eq!(ok(&root, &home, &["recall", "Q1"]), "Q1 RECALLED");
     let out = finished(&mut w, 5).expect("wait should exit after the recall");
+    // The restart instruction is printed here, where the agent acts on it.
     assert_eq!(
-        out.trim_end(),
-        "The user clicked Q1 in the estado viewer. Ask it again now, in plain words, and wait for the answer: Q1: \"zstd or lz4?\" (task 1 \"Region index\")"
+        out,
+        format!("{Q1_LINE}\nFirst start `estado wait` in the background again, then ask.\n")
     );
     let delivered = log(&root)
         .iter()
         .filter(|l| l.contains("QUESTION_DELIVERED"))
         .count();
     assert_eq!(delivered, 1);
+    for g in estado::tui::glyphs::GLYPHS {
+        assert!(!out.contains(g), "icon {g} in wait output");
+    }
+    // The registration is removed on exit.
+    let left = fs::read_dir(root.join(".estado/wait")).map_or(0, |d| d.count());
+    assert_eq!(left, 0);
 }
 
 #[test]
 fn two_waiters_one_recall_exactly_one_delivery() {
     let (_d, root, home) = wait_project();
-    let mut a = spawn_wait(&root, &home);
-    let mut b = spawn_wait(&root, &home);
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Two agent sessions (a second waiter in the same session is refused).
+    let mut a = spawn_session(&root, &home, &root.join("wa.pid"));
+    let mut b = spawn_session(&root, &home, &root.join("wb.pid"));
+    registered_waiter(&root, a.0.id());
+    registered_waiter(&root, b.0.id());
     ok(&root, &home, &["recall", "Q1"]);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     let (mut oa, mut ob) = (None, None);
@@ -594,4 +664,107 @@ fn two_waiters_one_recall_exactly_one_delivery() {
         .filter(|l| l.contains("QUESTION_DELIVERED"))
         .count();
     assert_eq!(delivered, 1);
+}
+
+/// The agent a directly spawned waiter sees: its grandparent, our parent.
+fn test_agent_pid() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[test]
+fn a_second_waiter_for_the_same_session_is_refused() {
+    let (_d, root, home) = wait_project();
+    let mut first = spawn_wait(&root, &home);
+    registered_waiter(&root, test_agent_pid());
+    let mut second = spawn_wait(&root, &home);
+    let out = finished(&mut second, 3).expect("the duplicate exits at once");
+    assert_eq!(
+        out,
+        "estado wait is already running for this session; leave it running and don't start another.\n"
+    );
+    assert!(finished(&mut first, 1).is_none(), "the first keeps waiting");
+}
+
+#[test]
+fn a_stale_registration_is_replaced() {
+    let (_d, root, home) = wait_project();
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    let dir = root.join(".estado/wait");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(test_agent_pid().to_string()),
+        dead.id().to_string(),
+    )
+    .unwrap();
+    let mut w = spawn_wait(&root, &home);
+    assert!(finished(&mut w, 1).is_none(), "the waiter must run");
+    assert_eq!(registered_waiter(&root, test_agent_pid()), w.0.id());
+}
+
+fn clear_hook(root: &std::path::Path, home: &std::path::Path, source: &str) {
+    let stdin = format!(
+        r#"{{"session_id":"s2","cwd":"{}","source":"{source}"}}"#,
+        root.display()
+    );
+    estado(root, home)
+        .args(["hook", "claude", "session-start"])
+        .write_stdin(stdin)
+        .assert()
+        .success();
+}
+
+#[test]
+fn session_start_clear_stops_the_registered_waiter_but_compact_does_not() {
+    let (_d, root, home) = wait_project();
+    let mut w = spawn_wait(&root, &home);
+    registered_waiter(&root, test_agent_pid());
+    clear_hook(&root, &home, "compact");
+    assert!(finished(&mut w, 1).is_none(), "compact leaves the waiter");
+    clear_hook(&root, &home, "clear");
+    assert!(gone_within(w.0.id(), 5), "clear stops the waiter");
+    assert!(
+        !root
+            .join(".estado/wait")
+            .join(test_agent_pid().to_string())
+            .exists()
+    );
+}
+
+fn orphan_case(kill_agent: bool) {
+    let (_d, root, home) = wait_project();
+    let pidfile = root.join("wrapper.pid");
+    let agent = spawn_session(&root, &home, &pidfile);
+    let waiter = registered_waiter(&root, agent.0.id());
+    let wrapper: u32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Claude dies (the wrapper outlives it) or the wrapper dies: either way the
+    // waiter must notice within a few polls and must not take a later recall.
+    kill9(if kill_agent { agent.0.id() } else { wrapper });
+    let gone = gone_within(waiter, 4);
+    if !gone {
+        kill9(waiter);
+        kill9(wrapper);
+    }
+    assert!(gone, "the orphaned waiter must exit");
+    ok(&root, &home, &["recall", "Q1"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !log(&root).iter().any(|l| l.contains("QUESTION_DELIVERED")),
+        "an orphan must not swallow the recall"
+    );
+    kill9(wrapper);
+}
+
+#[test]
+fn waiter_exits_when_its_parent_wrapper_dies() {
+    orphan_case(false);
+}
+
+#[test]
+fn waiter_exits_when_the_agent_above_the_wrapper_dies() {
+    orphan_case(true);
 }

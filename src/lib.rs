@@ -9,6 +9,7 @@ pub mod hook;
 pub mod ids;
 pub mod import;
 pub mod install;
+pub mod proc;
 pub mod project;
 pub mod recall;
 pub mod registry;

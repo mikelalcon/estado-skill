@@ -468,8 +468,14 @@ impl Board {
             }
             LogLine::Entry(e) => e,
         };
-        self.last_at = Some(entry.at);
         let event = Event::from_entry(entry);
+        // Recall bookkeeping is the viewer's and the waiter's, not agent activity.
+        if !matches!(
+            event,
+            Some(Event::Recalled { .. } | Event::Delivered { .. })
+        ) {
+            self.last_at = Some(entry.at);
+        }
         let raw = render_entry(&entry.ts, &entry.event, &entry.args);
         if let Some(ev) = &event {
             self.note_ids(ev);

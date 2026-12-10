@@ -122,14 +122,90 @@ pub fn prompt_json(agent: Agent, context: &str) -> String {
     v.to_string()
 }
 
-const WAIT_HINT: &str = "Keep `estado wait` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. Main session only; never in subagents.";
+/// What the Claude session-start summary tells the agent about `estado wait`.
+fn wait_hint(root: &Path, source: Option<&str>) -> String {
+    let mut h = format!(
+        "Keep `estado -C {} wait` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
+        shell_quote(&root.display().to_string())
+    );
+    if source == Some("compact") {
+        h.push_str(
+            " The conversation was compacted: the waiter you started earlier is probably still running; start one only if you know it has ended.",
+        );
+    }
+    h
+}
 
-/// Recalled questions as instruction lines; an error is logged and delivers nothing.
-fn deliver(store: &Store, now: &jiff::ZonedDateTime) -> Vec<String> {
-    crate::recall::deliver_at(store, now).unwrap_or_else(|e| {
-        eprintln!("estado hook: cannot deliver recalled questions: {e}");
-        Vec::new()
-    })
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Write this session's SESSION line (when new) and the delivery lines for
+/// pending recalls in ONE locked append; nothing to write means no lock at all.
+/// Returns the instruction lines. Errors are logged, never fatal.
+fn record_and_deliver(
+    store: &Store,
+    agent: Agent,
+    input: &HookInput,
+    now: &jiff::ZonedDateTime,
+) -> Vec<String> {
+    // An id with spaces or quotes would render an unparseable SESSION line.
+    let valid_id = input
+        .session_id
+        .as_ref()
+        .filter(|id| crate::commands::word("session id", id).is_ok());
+    let new_session = |board: &crate::replay::Board| {
+        valid_id
+            .filter(|id| !board.current().sessions.iter().any(|s| &s.id == *id))
+            .map(|id| Event::Session {
+                agent: agent.name().to_string(),
+                id: id.clone(),
+                folder: Some(input.cwd.display().to_string()),
+            })
+    };
+    let board = match store.board() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("estado hook: cannot read the log: {e}");
+            return Vec::new();
+        }
+    };
+    if new_session(&board).is_none() && board.current().pending_recalls().is_empty() {
+        return Vec::new();
+    }
+    let stamp = crate::clock::stamp(now);
+    store
+        .transact_many(|board| {
+            let mut lines = Vec::new();
+            if let Some(ev) = new_session(board) {
+                lines.push(crate::format::render_entry(&stamp, ev.name(), &ev.args()));
+            }
+            let (delivery, out) = crate::recall::plan_delivery(board, &stamp);
+            lines.extend(delivery);
+            Ok((lines, out))
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("estado hook: cannot update the log: {e}");
+            Vec::new()
+        })
+}
+
+/// After `/clear` the old conversation's waiter is dead weight: stop the one
+/// registered for this agent process so the new conversation starts its own.
+/// The hook's parent is the agent, or a shell wrapper whose parent is the agent.
+fn stop_old_waiter(store: &Store) {
+    let parent = crate::proc::parent();
+    crate::recall::stop_waiter(store, parent);
+    if let Some(g) = crate::proc::parent_of(parent).filter(|g| *g > 1) {
+        crate::recall::stop_waiter(store, g);
+    }
 }
 
 pub fn stop_json(agent: Agent, reason: &str) -> String {
@@ -161,8 +237,22 @@ fn turn_file(root: &Path, session_id: Option<&str>) -> PathBuf {
     root.join(project::DIR).join("turn").join(name)
 }
 
+/// Size of the log without the recall bookkeeping lines: those are written by
+/// the viewer and the waiter mid-turn and are not the agent's progress.
 fn log_len(store: &Store) -> u64 {
-    std::fs::metadata(store.log_path()).map_or(0, |m| m.len())
+    let Ok(bytes) = std::fs::read(store.log_path()) else {
+        return 0;
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| {
+            !matches!(
+                l.split_whitespace().nth(1),
+                Some("QUESTION_RECALLED" | "QUESTION_DELIVERED")
+            )
+        })
+        .map(|l| l.len() as u64 + 1)
+        .sum()
 }
 
 pub fn run(
@@ -195,26 +285,15 @@ pub fn run(
         ));
     }
 
-    // An id with spaces or quotes would render an unparseable SESSION line.
-    let valid_id = input
-        .session_id
-        .as_ref()
-        .filter(|id| crate::commands::word("session id", id).is_ok());
-    if let Some(id) = valid_id {
-        let res = store.transact_opt_at(now, |b| {
-            if b.current().sessions.iter().any(|s| &s.id == id) {
-                return Ok(None);
-            }
-            Ok(Some(Event::Session {
-                agent: agent.name().to_string(),
-                id: id.clone(),
-                folder: Some(input.cwd.display().to_string()),
-            }))
-        });
-        if let Err(e) = res {
-            eprintln!("estado hook: cannot record session: {e}");
-        }
+    if agent == Agent::Claude
+        && event == HookEvent::SessionStart
+        && input.source.as_deref() == Some("clear")
+    {
+        stop_old_waiter(&store);
     }
+    // Deliver before rendering and before the turn baseline: the summary then
+    // shows the question as delivered, and our own write is not "progress".
+    let delivered = record_and_deliver(&store, agent, input, now);
     if let Some(h) = home
         && let Err(e) = registry::add(h, &root)
     {
@@ -235,16 +314,14 @@ pub fn run(
                 ctx = format!("{w}\n{ctx}");
             }
             if agent == Agent::Claude {
-                ctx.push_str(&format!("\n{WAIT_HINT}"));
+                ctx.push_str(&format!("\n{}", wait_hint(&root, input.source.as_deref())));
             }
-            for l in deliver(&store, now) {
+            for l in &delivered {
                 ctx.push_str(&format!("\n{l}"));
             }
             Some(session_start_json(agent, &ctx))
         }
         HookEvent::Prompt => {
-            // Deliver before the baseline, so our own write is not "progress".
-            let delivered = deliver(&store, now);
             let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
             let path = turn_file(&root, input.session_id.as_deref());
             if let Some(dir) = path.parent() {
