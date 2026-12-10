@@ -39,6 +39,10 @@ pub fn describe(ev: &Event) -> String {
 
 pub fn resume_command(s: &Session, home: Option<&Path>) -> String {
     let cd = s.folder.as_deref().map(|f| {
+        if f.contains(char::is_whitespace) {
+            // `~` does not expand inside quotes, so keep the absolute path.
+            return format!("cd \"{f}\" && ");
+        }
         let shown = match home.and_then(|h| h.to_str()).filter(|h| !h.is_empty()) {
             Some(h) if f == h => "~".to_string(),
             Some(h) if f.strip_prefix(h).is_some_and(|r| r.starts_with('/')) => {
@@ -56,20 +60,33 @@ pub fn resume_command(s: &Session, home: Option<&Path>) -> String {
     }
 }
 
-fn hhmm(at: jiff::Timestamp) -> String {
-    at.to_zoned_datetime(jiff::tz::TimeZone::system())
-        .strftime("%H:%M")
-        .to_string()
+fn stamp(at: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let z = at.to_zoned_datetime(tz.clone());
+    if z.date() == now.to_zoned_datetime(tz).date() {
+        z.strftime("%H:%M").to_string()
+    } else {
+        z.strftime("%m-%d %H:%M").to_string()
+    }
 }
 
-fn timeline_items(plan: &Plan, n: usize) -> Vec<String> {
+fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
     plan.timeline
         .iter()
         .rev()
         .filter_map(|t| Some((t.at?, t.event.as_ref()?)))
         .take(n)
-        .map(|(at, ev)| format!("{} {}", hhmm(at), describe(ev)))
+        .map(|(at, ev)| format!("{} {}", stamp(at, now), describe(ev)))
         .collect()
+}
+
+/// Leaf rule as in `Plan::counts`: a subtask, or a task without live subtasks.
+fn is_leaf(plan: &Plan, t: &Task) -> bool {
+    t.id.is_sub()
+        || plan
+            .children(t.id.task)
+            .iter()
+            .all(|c| c.status == Status::Cancelled)
 }
 
 fn stalled_line(plan: &Plan, t: &Task) -> String {
@@ -120,7 +137,7 @@ fn state_name(s: Status) -> &'static str {
 
 /// Lines of one group; beyond `MAX_GROUP` they collapse into a "more" line when `cap`.
 fn push_group(out: &mut Vec<String>, lines: Vec<String>, cap: bool) {
-    if cap && lines.len() > MAX_GROUP {
+    if cap && lines.len() > MAX_GROUP + 1 {
         let more = lines.len() - MAX_GROUP;
         out.extend(lines.into_iter().take(MAX_GROUP));
         out.push(format!("… {more} more (estado status --full)"));
@@ -165,9 +182,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     let mut tail = Vec::new();
     let next: Vec<String> = tasks
         .iter()
-        .filter(|t| {
-            t.status == Status::Defined && (t.id.is_sub() || plan.children(t.id.task).is_empty())
-        })
+        .filter(|t| t.status == Status::Defined && is_leaf(plan, t))
         .take(3)
         .map(|t| format!("{} {}", t.id, quote(&t.title)))
         .collect();
@@ -177,14 +192,14 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     if opts.git_repo {
         let ids: Vec<String> = tasks
             .iter()
-            .filter(|t| t.status == Status::Done && t.commits.is_empty())
+            .filter(|t| t.status == Status::Done && t.commits.is_empty() && is_leaf(plan, t))
             .map(|t| t.id.to_string())
             .collect();
         if !ids.is_empty() {
             tail.push(format!("NOT_COMMITTED {}", ids.join(", ")));
         }
     }
-    let last = timeline_items(plan, 5);
+    let last = timeline_items(plan, 5, opts.now);
     if !last.is_empty() {
         tail.push(format!("LAST {}", last.join(" · ")));
     }
@@ -210,15 +225,14 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     out.extend(tail);
 
     if opts.full {
-        out.extend(full_sections(plan));
+        out.extend(full_sections(plan, opts.now));
     }
-    let _ = opts.now;
     let mut s = out.join("\n");
     s.push('\n');
     s
 }
 
-fn full_sections(plan: &Plan) -> Vec<String> {
+fn full_sections(plan: &Plan, now: jiff::Timestamp) -> Vec<String> {
     let mut out = vec![String::new(), "TASKS".to_string()];
     let line = |t: &Task, indent: &str| {
         let mut s = format!(
@@ -260,9 +274,82 @@ fn full_sections(plan: &Plan) -> Vec<String> {
     }
     out.push("EVENTS".to_string());
     out.extend(
-        timeline_items(plan, 20)
+        timeline_items(plan, 20, now)
             .into_iter()
             .map(|l| format!("  {l}")),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts() -> jiff::Timestamp {
+        "2026-12-10T15:00:00Z".parse().unwrap()
+    }
+    fn sess(agent: &str, folder: Option<&str>) -> Session {
+        Session {
+            agent: agent.into(),
+            id: "abc".into(),
+            folder: folder.map(String::from),
+            at: ts(),
+        }
+    }
+
+    #[test]
+    fn describe_short_is_unchanged() {
+        let ev = Event::Answer {
+            q: "Q3".parse().unwrap(),
+            summary: "zstd".into(),
+        };
+        assert_eq!(describe(&ev), "QUESTION_ANSWERED Q3 \"zstd\"");
+    }
+
+    #[test]
+    fn describe_cuts_at_60_chars_on_char_boundary() {
+        let ev = Event::Answer {
+            q: "Q3".parse().unwrap(),
+            summary: "éé🚀日本語".repeat(20),
+        };
+        let d = describe(&ev);
+        assert_eq!(d.chars().count(), 60);
+        assert!(d.ends_with('…'));
+        assert!(d.starts_with("QUESTION_ANSWERED Q3 \"éé"));
+    }
+
+    #[test]
+    fn resume_variants() {
+        let home = Path::new("/Users/me");
+        let h = Some(home);
+        assert_eq!(
+            resume_command(&sess("claude", Some("/Users/me/dev/x")), h),
+            "cd ~/dev/x && claude --resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("claude", Some("/Users/me")), h),
+            "cd ~ && claude --resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("claude", Some("/Users/mex/dev")), h),
+            "cd /Users/mex/dev && claude --resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("codex", Some("/srv/p")), h),
+            "cd /srv/p && codex resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("aider", Some("/srv/p")), h),
+            "cd /srv/p && aider session abc"
+        );
+        assert_eq!(resume_command(&sess("aider", None), h), "aider session abc");
+        assert_eq!(
+            resume_command(&sess("claude", None), None),
+            "claude --resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("claude", Some("/Users/me/my dir")), h),
+            "cd \"/Users/me/my dir\" && claude --resume abc"
+        );
+    }
 }

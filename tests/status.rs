@@ -29,10 +29,10 @@ fn status_matches_example() {
     );
     assert!(!out.contains("NOT_COMMITTED"));
     assert!(
-        out.contains("LAST 14:55 SUBTASK_COMMITTED 9.1") || out.contains("LAST "),
+        out.contains("LAST 14:55 SUBTASK_COMMITTED 9.1 a1b2c3d · 14:55 SUBTASK_DONE 9.1 \"4 MB world saves in 80 ms\" · 14:40 SUBTASK_RESUMED 9.2"),
         "{out}"
     );
-    assert!(!out.contains("NEXT 9 "), "{out}");
+    assert!(!out.contains("NEXT"), "{out}");
     for g in GLYPHS {
         assert!(!out.contains(g), "icon {g} leaked into status");
     }
@@ -41,6 +41,15 @@ fn status_matches_example() {
         full.contains("DECISIONS") && full.contains("QUESTIONS"),
         "{full}"
     );
+    for needle in [
+        "9 \"World saving\" DEFINED",
+        "9.1 \"Chunk file format\" DONE",
+        "9.2 \"Region index\" IN_PROGRESS",
+        "Q3 \"zstd or lz4?\" ANSWERED \"zstd\"",
+        "D2 \"zstd: 2x faster load\"",
+    ] {
+        assert!(full.contains(needle), "{needle} missing in {full}");
+    }
     for g in GLYPHS {
         assert!(!full.contains(g), "icon {g} leaked into status --full");
     }
@@ -101,4 +110,77 @@ fn status_without_project_exits_2() {
     let d = tempfile::tempdir().unwrap();
     let base = d.path().canonicalize().unwrap();
     estado(&base, &base).arg("status").assert().code(2);
+}
+
+#[test]
+fn next_lists_leaves_in_id_order_max_three() {
+    let mut log = String::from("# estado log v1\n");
+    log += "2026-12-10T15:00:00+00:00 NEW_TASK 1 \"parent\"\n";
+    log += "2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.1 \"a\"\n";
+    log += "2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.2 \"b\"\n";
+    log += "2026-12-10T15:00:00+00:00 NEW_TASK 2 \"solo\"\n";
+    log += "2026-12-10T15:00:00+00:00 NEW_TASK 3 \"c\"\n";
+    let (_d, root, home) = setup(&log);
+    let out = ok(&root, &home, &["status"]);
+    assert!(
+        out.lines()
+            .any(|l| l == "NEXT 1.1 \"a\" · 1.2 \"b\" · 2 \"solo\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn done_parent_with_committed_subtasks_is_not_flagged() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = project();
+    git(&root, &["init"]);
+    let log = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"p\"\n\
+2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.1 \"s\"\n\
+2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.2 \"t\"\n\
+2026-12-10T15:00:01+00:00 SUBTASK_DONE 1.1 \"ok\"\n\
+2026-12-10T15:00:02+00:00 SUBTASK_COMMITTED 1.1 abc1234\n\
+2026-12-10T15:00:03+00:00 SUBTASK_DONE 1.2 \"ok\"\n\
+2026-12-10T15:00:04+00:00 TASK_DONE 1 \"ok\"\n";
+    std::fs::write(root.join(".estado/log"), log).unwrap();
+    let out = ok(&root, &home, &["status"]);
+    assert!(out.lines().any(|l| l == "NOT_COMMITTED 1.2"), "{out}");
+}
+
+#[test]
+fn group_of_nine_is_not_collapsed_but_ten_is() {
+    for (n, collapsed) in [(9, false), (10, true)] {
+        let mut log = String::from("# estado log v1\n");
+        for i in 1..=n {
+            log += &format!("2026-12-10T15:00:00+00:00 NEW_TASK {i} \"t{i}\"\n");
+            log += &format!("2026-12-10T15:00:01+00:00 TASK_STARTED {i}\n");
+        }
+        // pad over 30 lines with questions
+        for q in 1..=25 {
+            log += &format!("2026-12-10T15:00:02+00:00 OPEN_QUESTION Q{q} \"q{q}?\"\n");
+        }
+        let (_d, root, home) = setup(&log);
+        let out = ok(&root, &home, &["status"]);
+        assert_eq!(out.contains("… "), collapsed, "n={n}\n{out}");
+        if !collapsed {
+            assert!(out.contains("IN_PROGRESS 9 \"t9\""), "{out}");
+        } else {
+            assert!(out.contains("… 2 more (estado status --full)"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn last_shows_date_for_other_days() {
+    let log = "# estado log v1\n\
+2026-12-08T09:05:00+00:00 NEW_TASK 1 \"a\"\n\
+2026-12-10T10:00:00+00:00 TASK_STARTED 1\n";
+    let (_d, root, home) = setup(log);
+    let out = ok(&root, &home, &["status"]);
+    assert!(
+        out.contains("LAST 10:00 TASK_STARTED 1 · 12-08 09:05 NEW_TASK 1 \"a\""),
+        "{out}"
+    );
 }
