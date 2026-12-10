@@ -230,7 +230,36 @@ fn committed_without_repo_or_sha_is_usage() {
         .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
         .args(["committed", "1"])
         .assert()
-        .code(2);
+        .code(2)
+        .stderr(predicates::str::contains("not in a git repository"));
+}
+
+#[test]
+fn committed_from_worktree_uses_worktree_head() {
+    if !have_git() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let main = base.join("main");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+    git(&main, &["worktree", "add", "-q", "../wt", "-b", "wt"]);
+    let wt = base.join("wt");
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "w"]);
+    let wt_head = git(&wt, &["rev-parse", "--short", "HEAD"]);
+    let main_head = git(&main, &["rev-parse", "--short", "HEAD"]);
+    assert_ne!(wt_head, main_head);
+    ok(&main, &home, &["init"]);
+    ok(&wt, &home, &["add", "x"]);
+    ok(&wt, &home, &["committed", "1"]);
+    assert_eq!(
+        log(&main).last().unwrap(),
+        &format!("{T} TASK_COMMITTED 1 {wt_head}")
+    );
 }
 
 #[test]
@@ -309,13 +338,13 @@ fn init_registers_project_and_tolerates_readonly_home() {
     let p2 = base.join("p");
     fs::create_dir_all(&home2).unwrap();
     fs::create_dir_all(&p2).unwrap();
+    let _guard = RestoreMode(home2.clone(), 0o755);
     fs::set_permissions(&home2, fs::Permissions::from_mode(0o555)).unwrap();
     estado(&p2, &home2)
         .arg("init")
         .assert()
         .success()
         .stderr(predicates::str::contains("could not register"));
-    fs::set_permissions(&home2, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(p2.join(".estado/log").exists());
 }
 

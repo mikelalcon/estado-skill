@@ -54,6 +54,8 @@ pub fn is_root() -> bool {
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let o = Std::new("git")
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-c",
             "user.name=t",
@@ -85,4 +87,15 @@ pub fn project() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) 
     std::fs::create_dir_all(&root).unwrap();
     ok(&root, &home, &["init"]);
     (d, root, home)
+}
+
+/// Restores a path's permissions on drop, so a failed assertion cannot leave
+/// an undeletable directory behind.
+pub struct RestoreMode(pub std::path::PathBuf, pub u32);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
 }
