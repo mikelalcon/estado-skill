@@ -358,7 +358,7 @@ pub fn lines_with(
     let mut sections: Vec<Vec<Line<'static>>> = Vec::new();
 
     let mut sec: Vec<Line<'static>> = Vec::new();
-    let (_, _, cut) = title_parts(plan, id, width + 2);
+    let (_, _, cut) = title_parts(plan, id, width + 4);
     if cut {
         for l in wrap("", &format!("{id} {}", task.title), width) {
             sec.push(Line::styled(l, BOLD));
@@ -1054,5 +1054,84 @@ mod tests {
         assert!(l.width() <= 4);
         // The cut title is repeated in full in the body.
         assert_eq!(text(&p, "9.2", 20)[0], "9.2 Region index");
+    }
+
+    #[test]
+    fn long_reasons_wrap_in_full_at_a_narrow_width() {
+        let r = "the disk filled up while the region index was being written so every later chunk got truncated and the whole build had to be thrown away";
+        assert!(r.len() >= 130);
+        let rejoin = |l: &[String], from: &str| {
+            let i = l.iter().position(|s| s.contains(from)).unwrap();
+            l[i..]
+                .iter()
+                .take_while(|s| !s.is_empty())
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let cases = [
+            ("TASK_FAILED 1", format!("\"{r}\""), true),
+            ("TASK_DONE 1", format!("\"{r}\""), false),
+        ];
+        for (ev, arg, head) in cases {
+            let log = format!(
+                "# estado log v1\n{T}10:00:00+00:00 NEW_TASK 1 \"t\"\n{T}10:05:00+00:00 TASK_STARTED 1\n{T}12:00:00+00:00 {ev} {arg}\n"
+            );
+            let l = text(&plan_of(&log), "1", 32);
+            assert!(
+                l.iter().all(|s| !s.contains('…') && s.width() <= 32),
+                "{l:#?}"
+            );
+            if head {
+                assert!(rejoin(&l, "Failed").contains(r), "{l:#?}");
+            }
+            let hist = rejoin(&l, "12:00  ");
+            assert!(hist.contains(r), "{l:#?}");
+        }
+        let log = format!(
+            "# estado log v1\n{T}10:00:00+00:00 NEW_TASK 1 \"t\"\n{T}10:05:00+00:00 TASK_STARTED 1\n\
+{T}10:10:00+00:00 TASK_STALLED 1 \"w\"\n{T}10:20:00+00:00 TASK_RESUMED 1 \"{r}\"\n\
+{T}10:30:00+00:00 TASK_NO_COMMIT 1 \"{r}\"\n"
+        );
+        let l = text(&plan_of(&log), "1", 32);
+        assert!(
+            l.iter().all(|s| !s.contains('…') && s.width() <= 32),
+            "{l:#?}"
+        );
+        assert!(rejoin(&l, "10:30  ").contains(r), "{l:#?}");
+        assert!(rejoin(&l, "10:20  ").contains(r), "{l:#?}");
+        assert!(rejoin(&l, "no commit needed:").contains(r), "{l:#?}");
+    }
+
+    #[test]
+    fn late_progress_reopens_the_task_like_replay_and_a_done_task_keeps_its_finish_time() {
+        let base = format!(
+            "# estado log v1\n{T}10:00:00+00:00 NEW_TASK 1 \"t\"\n{T}10:05:00+00:00 TASK_STARTED 1\n\
+{T}12:00:00+00:00 TASK_DONE 1\n"
+        );
+        let l = text(&plan_of(&base), "1", 80).join("\n");
+        assert!(
+            l.contains("Done 12:00 after 1h 55m") && l.contains("finished 12:00"),
+            "{l}"
+        );
+        // Replay turns a task with a later progress line back to IN_PROGRESS, and the
+        // card agrees with that: it is working again, not finished.
+        let late = format!("{base}{T}12:30:00+00:00 TASK_PROGRESS 1 100% \"late\"\n");
+        let l = text(&plan_of(&late), "1", 80).join("\n");
+        assert!(l.contains("Working since 12:30"), "{l}");
+        assert!(!l.contains("finished"), "{l}");
+    }
+
+    #[test]
+    fn title_cut_flag_uses_the_real_box_width() {
+        // Box 24 wide: border row has 22 cells; " 1 abcdefghij " (14) + " ⏳ STALLED " (12) > 22.
+        let log = format!(
+            "# estado log v1\n{T}10:00:00+00:00 NEW_TASK 1 \"abcdefghij\"\n{T}10:01:00+00:00 TASK_STARTED 1\n{T}10:02:00+00:00 TASK_STALLED 1 \"x\"\n"
+        );
+        let p = plan_of(&log);
+        let (_, _, cut) = title_parts(&p, "1".parse().unwrap(), 28);
+        assert!(!cut);
+        // Inner width 24 means a 28-wide box: no repeated title line.
+        assert!(!text(&p, "1", 24)[0].starts_with("1 abcdefghij"));
     }
 }
