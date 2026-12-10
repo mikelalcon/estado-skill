@@ -391,3 +391,97 @@ fn exits_zero_from_a_deleted_cwd() {
     );
     assert!(o.stdout.is_empty());
 }
+
+#[test]
+fn stop_nudges_at_most_once_per_turn_without_guard_field() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    hook(&root, &home, "codex", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    let first = hook(&root, &home, "codex", "stop", &stdin_for(&root, "")).1;
+    assert_eq!(json(&first)["decision"], "block");
+    for _ in 0..2 {
+        assert_eq!(
+            hook(&root, &home, "codex", "stop", &stdin_for(&root, "")).1,
+            ""
+        );
+    }
+    // The next prompt re-arms it.
+    hook(&root, &home, "codex", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "three\n").unwrap();
+    let again = hook(&root, &home, "codex", "stop", &stdin_for(&root, "")).1;
+    assert_eq!(json(&again)["decision"], "block");
+}
+
+#[test]
+fn committed_log_does_not_trigger_the_stop_nudge() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    std::fs::remove_file(root.join(".estado/.gitignore")).unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "track estado"]);
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    // estado's own files change during the turn (session line, turn file, lock).
+    std::fs::write(root.join(".estado/log"), "# estado log v1\n# x\n").unwrap();
+    assert_eq!(
+        hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1,
+        ""
+    );
+    // Real work still nudges.
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_eq!(
+        json(&hook(&root, &home, "claude", "stop", &stdin_for(&root, "")).1)["decision"],
+        "block"
+    );
+}
+
+#[test]
+fn session_start_after_clear_or_compact_does_not_warn() {
+    let (_d, root, home) = project();
+    let s = |id: &str, src: &str| {
+        format!(
+            r#"{{"session_id":"{id}","cwd":"{}","source":"{src}"}}"#,
+            root.display()
+        )
+    };
+    let at = |id: &str, src: &str, now: &str| {
+        hook_at(
+            &root,
+            &home,
+            "claude",
+            "session-start",
+            &s(id, src),
+            now,
+            None,
+        )
+        .1
+    };
+    at("sA", "startup", "2026-12-10T15:00:00Z");
+    let out = at("sB", "clear", "2026-12-10T15:01:00Z");
+    assert!(!out.contains("another session"), "{out}");
+    let out = at("sC", "compact", "2026-12-10T15:02:00Z");
+    assert!(!out.contains("another session"), "{out}");
+    assert_eq!(sessions(&root).len(), 3);
+    let out = at("sD", "startup", "2026-12-10T15:03:00Z");
+    assert!(out.contains("another session"), "{out}");
+}
+
+#[test]
+fn session_id_with_a_space_is_not_recorded() {
+    let (_d, root, home) = project();
+    let stdin = format!(r#"{{"session_id":"a b","cwd":"{}"}}"#, root.display());
+    for _ in 0..2 {
+        assert_eq!(
+            hook(&root, &home, "claude", "prompt", &stdin),
+            (0, String::new())
+        );
+    }
+    let stdin = format!(r#"{{"session_id":"a\"b","cwd":"{}"}}"#, root.display());
+    assert_eq!(hook(&root, &home, "claude", "session-start", &stdin).0, 0);
+    assert!(sessions(&root).is_empty(), "{:?}", sessions(&root));
+}

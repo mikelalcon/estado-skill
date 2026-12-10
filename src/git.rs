@@ -9,6 +9,7 @@ fn run_raw(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0") // never take .git/index.lock
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -58,7 +59,7 @@ fn status_paths(raw: &[u8]) -> Vec<&[u8]> {
 
 /// One whitespace-free token `{short head|nohead}-{16 hex}`. The hex is a
 /// stable FNV-1a hash of the raw `status --porcelain=v1 -z --untracked-files=all`
-/// output plus, for every path it lists, the file's size and mtime (nanoseconds)
+/// output (without `.estado/`) plus, for every path it lists, the file's size and mtime (nanoseconds)
 /// or "missing". Repeat edits change mtime/size, so they change the token;
 /// cost scales with the number of changed files only.
 pub fn turn_fingerprint(dir: &Path) -> Option<String> {
@@ -68,7 +69,16 @@ pub fn turn_fingerprint(dir: &Path) -> Option<String> {
     }
     let status = run_raw(
         dir,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            // estado's own folder (log, lock, turn files) must not count as
+            // work, or a project that commits its log nudges every turn.
+            "--",
+            ":(top,exclude).estado",
+        ],
     )?;
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"])?);
     let mut buf = status.clone();

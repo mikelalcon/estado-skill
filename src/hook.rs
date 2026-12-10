@@ -61,6 +61,9 @@ pub struct HookInput {
     pub session_id: Option<String>,
     pub cwd: PathBuf,
     pub continuing: bool,
+    /// SessionStart `source`: "startup", "resume", "clear" or "compact".
+    /// Absent (Codex, Antigravity) means "startup".
+    pub source: Option<String>,
 }
 
 fn first_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
@@ -89,6 +92,7 @@ pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
             .map(PathBuf::from)
             .unwrap_or_else(|| fallback_cwd.to_path_buf()),
         continuing,
+        source: first_str(&v, &["source"]),
     }
 }
 
@@ -113,6 +117,7 @@ pub fn stop_json(agent: Agent, reason: &str) -> String {
 }
 
 const STOP_REASON: &str = "estado: you changed files this turn but logged nothing — log progress (estado progress/done/ask …), then finish.";
+const NUDGED: &str = "nudged";
 const ACTIVE_WINDOW_SECS: i64 = 600;
 
 fn turn_file(root: &Path, session_id: Option<&str>) -> PathBuf {
@@ -154,6 +159,7 @@ pub fn run(
     if event == HookEvent::SessionStart
         && let Ok(board) = store.board()
         && let Some(last) = board.current().sessions.last()
+        && !matches!(input.source.as_deref(), Some("clear" | "compact"))
         && Some(&last.id) != input.session_id.as_ref()
         && let Some(at) = board.last_at
         && now.timestamp().as_second() - at.as_second() <= ACTIVE_WINDOW_SECS
@@ -165,7 +171,12 @@ pub fn run(
         ));
     }
 
-    if let Some(id) = &input.session_id {
+    // An id with spaces or quotes would render an unparseable SESSION line.
+    let valid_id = input
+        .session_id
+        .as_ref()
+        .filter(|id| crate::commands::word("session id", id).is_ok());
+    if let Some(id) = valid_id {
         let res = store.transact_opt_at(now, |b| {
             if b.current().sessions.iter().any(|s| &s.id == id) {
                 return Ok(None);
@@ -207,6 +218,7 @@ pub fn run(
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
+            // A fresh baseline: also clears the "already nudged" marker.
             let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
             (agent == Agent::Antigravity).then(|| "{}".to_string())
         }
@@ -218,13 +230,21 @@ fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<S
     if input.continuing {
         return None;
     }
-    let text = std::fs::read_to_string(turn_file(root, input.session_id.as_deref())).ok()?;
-    let (len, fp) = text.trim().split_once(' ')?;
+    let path = turn_file(root, input.session_id.as_deref());
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut parts = text.trim().splitn(3, ' ');
+    let (len, fp) = (parts.next()?, parts.next()?);
+    if parts.next() == Some(NUDGED) {
+        return None; // this turn already nudged once
+    }
     if log_len(store) > len.parse::<u64>().ok()? || fp == "-" {
         return None;
     }
     if git::turn_fingerprint(&input.cwd).is_none_or(|now| now == fp) {
         return None;
     }
+    // Self-limiting whatever the agent's loop-guard field says: the next
+    // prompt hook writes a fresh baseline and re-arms the nudge.
+    let _ = std::fs::write(&path, format!("{len} {fp} {NUDGED}"));
     Some(stop_json(agent, STOP_REASON))
 }

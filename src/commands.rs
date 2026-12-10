@@ -162,7 +162,7 @@ fn parse_pct(s: &str) -> Result<u8, CmdError> {
     }
 }
 
-fn word(what: &str, s: &str) -> Result<String, CmdError> {
+pub fn word(what: &str, s: &str) -> Result<String, CmdError> {
     if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"') {
         return usage(format!("{what} must be one word, got {s:?}"));
     }
