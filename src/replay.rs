@@ -313,9 +313,7 @@ impl Plan {
             Event::Pr { id, pr } => self.with_task(*id, at, |t| t.pr = Some(pr.clone())),
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
-                if task.is_some_and(|t| !self.tasks.contains_key(&t))
-                    || self.questions.contains_key(q)
-                {
+                if self.questions.contains_key(q) {
                     return;
                 }
                 self.questions.insert(
@@ -340,11 +338,6 @@ impl Plan {
                 }
             }
             Event::Decide { d, q, task, text } => {
-                if q.is_some_and(|q| !self.questions.contains_key(&q))
-                    || task.is_some_and(|t| !self.tasks.contains_key(&t))
-                {
-                    return;
-                }
                 self.decisions.push(Decision {
                     d: *d,
                     q: *q,
@@ -588,9 +581,24 @@ mod tests {
             r#"OPEN_QUESTION Q1 1 "q""#
         ));
         assert!(b.current().tasks.is_empty());
-        assert!(b.current().questions.is_empty());
         assert_eq!(b.current().timeline.len(), 2);
         assert_eq!(b.alloc_q(), QId(2));
+    }
+
+    #[test]
+    fn questions_and_decisions_keep_foreign_links() {
+        let b = board(&log!(
+            r#"OPEN_QUESTION Q3 "old""#,
+            "CLEAN_TASKS",
+            r#"OPEN_QUESTION Q4 7 "linked to unknown task""#,
+            r#"DECISION D1 Q3 7 "cites past plan""#,
+        ));
+        let p = b.current();
+        assert_eq!(p.decisions.len(), 1);
+        assert_eq!(p.decisions[0].q, Some(QId(3)));
+        let open = p.open_questions();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].task, Some(id("7")));
     }
 
     #[test]
