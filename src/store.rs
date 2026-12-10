@@ -202,7 +202,7 @@ mod tests {
                 let id = b.alloc_task(None);
                 Ok((
                     Event::NewTask {
-                        id: id.clone(),
+                        id,
                         title: title.into(),
                     },
                     id.to_string(),
