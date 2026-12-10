@@ -1,0 +1,137 @@
+---
+name: estado
+description: Record project progress in the estado log (tasks, subtasks, progress, stalls, open questions, decisions, commits) with the `estado` command. Use it whenever the project has a `.estado/` folder, and start it (`estado init`) whenever the work has 3+ steps, a written plan, or subagents — even if the user never mentions estado. Also use it for "where are we", "status", "what's pending", resuming after a restart, and to start tracking a session that is already underway (backfill with `estado import`).
+---
+
+# estado: keep the project's progress log current
+
+The user watches this project's progress in the estado viewer instead of asking you
+"where are we?". It replays `.estado/log`, a file you append to through the `estado`
+command. So the log is how the user sees your work: tasks you don't log are invisible,
+and questions you don't log can get buried under long reports.
+The log also restores your own state after a restart or a context compaction.
+
+## When
+
+- The project has a `.estado/` folder (look in the current folder and its parents): always keep the log current.
+- There is no `.estado/`, but the work has 3+ steps, a written plan, or uses subagents:
+  run `estado init` in the project folder, then log the plan.
+- estado starts in a session that has already done work: backfill first (see "Adopting mid-session").
+- Small one-off questions or edits in a project without `.estado/`: don't start it.
+
+At session start you may get an estado summary injected by a hook. If not, run
+`estado status` before doing anything else in a project that has `.estado/`.
+
+## Commands
+
+`add`, `ask` and `decide` print the new id. Use that id afterwards; never guess ids.
+
+```
+estado init                               start the log in the current folder
+estado add "title"                        new task            -> 9
+estado add 9 "title"                      new subtask of 9    -> 9.1
+estado start 9.1
+estado progress 9.1 40 "what happened" ["why it is slow"]
+estado stall 9.1 Q3                       waiting on question Q3
+estado stall 9.1 "waiting for CI"         waiting on something else
+estado resume 9.1 ["msg"]
+estado done 9.1 ["result"]
+estado fail 9.1 "reason"
+estado cancel 9.1 "reason"                decided not to do it (stays visible)
+estado rename 9.1 "new title"
+estado delete 9.1 ["reason"]              created by mistake (hidden)
+estado ask ["task"] "question"            -> Q3   (task id first, optional)
+estado answer Q3 "summary of the answer"
+estado retire Q3 "why it no longer matters"
+estado decide [Q3] [9.1] "decision, and why"   -> D2
+estado committed 9.1 [sha]                default: HEAD of your current folder
+estado pushed 9.1 [remote/branch]         default: upstream of the current branch
+estado pr 9.1 42
+estado clean "reason"                     archive the plan and start fresh
+estado import FILE "how it was reconstructed"
+estado status                             compact summary; --full for everything
+```
+
+Use literal arguments only: no `$(...)`, pipes, redirects or `&&` chains. That keeps
+every call pre-approved and cheap. Put text in double quotes; if it contains `$`,
+a backtick or `!`, use single quotes instead.
+`-C PATH` (before the command) targets a project from another folder.
+
+## Lifecycle
+
+```
+task / subtask:  DEFINED -> IN_PROGRESS -> DONE
+                              |   ^      \-> FAILED -> (start again) -> IN_PROGRESS
+                              v   | resume
+                            STALLED (on a question or a reason)
+                 any state -> CANCELLED          delete = mistake, hidden
+question:        OPEN -> ANSWERED | RETIRED
+```
+
+When a question is answered, tasks stalled on it show as ready to resume. Resume them.
+
+## Rules
+
+- Log the plan as soon as it exists: one `add` per task, subtasks under their parent.
+- Log every transition when it happens, not in a batch at the end: start, progress at
+  meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
+- Every question you ask the user goes through `estado ask` first. When they answer,
+  `estado answer`. When their reply makes a question moot, `estado retire`.
+- When a choice changes the plan, `estado decide` with a one-line reason.
+- After committing: `estado committed ID`. After pushing or opening a PR: `estado pushed` / `estado pr`.
+- Starting over: retire questions that no longer matter, then `estado clean "reason"`.
+- Keep messages short (under 80 characters). Never put secrets in the log.
+- Never edit `.estado/log` by hand; it is append-only and estado validates every line.
+
+## Talking to the user
+
+The log-line format belongs to the log file. In chat, write normally:
+
+- Ask questions in plain language, labeled with their id, e.g. "Q3: should saves be
+  compressed?". The user can then say "let's talk about Q3".
+- When asked how things are going, summarize in a few plain sentences. Don't paste raw
+  log lines or `estado status` output as the answer.
+
+## Subagents
+
+Give each subagent its task id and this block, so its progress and questions land in the
+log directly instead of in a long report:
+
+```
+You are on estado task 9.2. Log with literal arguments only:
+estado start 9.2 · estado progress 9.2 PCT "msg" · estado ask 9.2 "question" · estado done 9.2 "result"
+```
+
+## Adopting mid-session
+
+When estado starts in a session that already did work (the user asks, or the rule above
+applies late), reconstruct what you can before continuing:
+
+1. Gather it from the conversation, plan files and `git log`: tasks and their states,
+   commits (sha and time), decisions made, questions still waiting for the user.
+2. Write it with your file tool to `.estado/backfill.txt`, one event per line in the log
+   format, with ids you number yourself and timestamps where you know them
+   (git commit times are good; a line without a timestamp inherits the previous one):
+
+   ```
+   2026-12-01T09:00:00+01:00 NEW_TASK 1 "Design the save format"
+   TASK_STARTED 1
+   2026-12-01T11:30:00+01:00 TASK_COMMITTED 1 a1b2c3d
+   TASK_DONE 1 "format v1"
+   NEW_TASK 2 "Region index"
+   OPEN_QUESTION Q1 2 "zstd or lz4?"
+   DECISION D1 1 "one file per region"
+   ```
+
+3. Run `estado import .estado/backfill.txt "reconstructed from <where>"`. It checks the
+   whole file and lists every bad line by number; fix them and run it again.
+
+Don't invent detail you don't have: leave out times you don't know, and skip tasks you
+can't place. The viewer marks imported lines as reconstructed. The full line format is
+in `references/format.md`.
+
+## If `estado` is missing
+
+If the command isn't found, tell the user once: "estado isn't installed: run
+`cargo install --path <estado-skill clone>` then `estado install`". Then carry on
+without logging. Don't write the log by hand.
