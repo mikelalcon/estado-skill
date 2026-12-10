@@ -1,0 +1,327 @@
+//! `estado install` / `uninstall`: edits the user's agent config, always backed up first.
+
+pub mod claude;
+pub mod ops;
+
+use crate::store::CmdError;
+use serde_json::Value;
+use similar::TextDiff;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Target {
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Claude => "claude",
+            Target::Codex => "codex",
+            Target::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// Agents whose config folder exists under `home`.
+pub fn detect(home: &Path) -> Vec<Target> {
+    [
+        (Target::Claude, ".claude"),
+        (Target::Codex, ".codex"),
+        (Target::Antigravity, ".gemini"),
+    ]
+    .into_iter()
+    .filter(|(_, d)| home.join(d).is_dir())
+    .map(|(t, _)| t)
+    .collect()
+}
+
+#[derive(Clone, Debug)]
+pub enum JsonEdit {
+    ClaudeInstall { exe: PathBuf },
+    ClaudeUninstall,
+    // Task 14 adds the codex / antigravity variants.
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    WriteFile { path: PathBuf, content: String },
+    UpsertBlock { path: PathBuf, block: String },
+    RemoveBlock { path: PathBuf },
+    EditJson { path: PathBuf, edit: JsonEdit },
+    RemovePath { path: PathBuf },
+}
+
+/// Ops for a target. Codex and Antigravity arrive in Task 14: nothing to do for them yet.
+pub fn install_ops(t: Target, home: &Path, exe: &Path) -> Vec<Op> {
+    match t {
+        Target::Claude => claude::install_ops(home, exe),
+        Target::Codex | Target::Antigravity => Vec::new(),
+    }
+}
+
+pub fn uninstall_ops(t: Target, home: &Path) -> Vec<Op> {
+    match t {
+        Target::Claude => claude::uninstall_ops(home),
+        Target::Codex | Target::Antigravity => Vec::new(),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    /// One line per file, plus diffs on a dry run; printed to stdout.
+    pub messages: Vec<String>,
+    /// Why a target was skipped; printed to stderr.
+    pub errors: Vec<String>,
+    /// True when something was skipped (exit 3).
+    pub failed: bool,
+}
+
+enum Plan {
+    Write {
+        path: PathBuf,
+        old: Option<String>,
+        new: String,
+    },
+    Remove {
+        path: PathBuf,
+    },
+}
+
+fn io(path: &Path, what: &str, e: std::io::Error) -> CmdError {
+    CmdError::Io(format!("cannot {what} {}: {e}", path.display()))
+}
+
+fn read_opt(path: &Path) -> Result<Option<String>, CmdError> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(path, "read", e)),
+    }
+}
+
+/// Compute what one op would do. `Ok(Err(msg))`: the file can't be edited safely.
+fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
+    Ok(Ok(match op {
+        Op::WriteFile { path, content } => Plan::Write {
+            old: read_opt(path)?,
+            path: path.clone(),
+            new: content.clone(),
+        },
+        Op::UpsertBlock { path, block } => {
+            let old = read_opt(path)?;
+            let new = ops::upsert_block(old.as_deref().unwrap_or(""), block);
+            Plan::Write {
+                path: path.clone(),
+                old,
+                new,
+            }
+        }
+        Op::RemoveBlock { path } => {
+            let Some(old) = read_opt(path)? else {
+                return Ok(Ok(Plan::Remove {
+                    path: PathBuf::new(),
+                }));
+            };
+            let new = ops::remove_block(&old);
+            Plan::Write {
+                path: path.clone(),
+                old: Some(old),
+                new,
+            }
+        }
+        Op::EditJson { path, edit } => {
+            let old = read_opt(path)?;
+            let mut v: Value = match old.as_deref() {
+                None => Value::Object(Default::default()),
+                Some(t) if t.trim().is_empty() => Value::Object(Default::default()),
+                Some(t) => match serde_json::from_str(t) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Ok(Err(format!(
+                            "{} is not valid JSON; left untouched",
+                            path.display()
+                        )));
+                    }
+                },
+            };
+            let uninstalling = matches!(edit, JsonEdit::ClaudeUninstall);
+            if old.is_none() && uninstalling {
+                return Ok(Ok(Plan::Remove {
+                    path: PathBuf::new(),
+                }));
+            }
+            if let Err(why) = claude::apply_edit(edit, &mut v) {
+                return Ok(Err(format!("{}: {why}; left untouched", path.display())));
+            }
+            let mut new = serde_json::to_string_pretty(&v).expect("json serializes");
+            new.push('\n');
+            Plan::Write {
+                path: path.clone(),
+                old,
+                new,
+            }
+        }
+        Op::RemovePath { path } => Plan::Remove { path: path.clone() },
+    }))
+}
+
+fn files_under(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        if let Ok(rd) = fs::read_dir(path) {
+            let mut kids: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            kids.sort();
+            for k in kids {
+                files_under(&k, out);
+            }
+        }
+    } else if path.is_file() {
+        out.push(path.to_path_buf());
+    }
+}
+
+fn diff(path: &Path, old: &str, new: &str) -> String {
+    let (a, b) = (
+        format!("a/{}", path.display()),
+        format!("b/{}", path.display()),
+    );
+    TextDiff::from_lines(old, new)
+        .unified_diff()
+        .header(&a, &b)
+        .to_string()
+}
+
+/// Copy `path` to `<home>/.estado/backups/<stamp>/<path relative to home>`; never overwrites.
+fn backup(path: &Path, home: &Path, stamp: &str) -> Result<PathBuf, CmdError> {
+    let rel = path
+        .strip_prefix(home)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| PathBuf::from(path.file_name().unwrap_or_default()));
+    let base = home.join(".estado").join("backups");
+    let mut n = 1;
+    loop {
+        let dir = if n == 1 {
+            stamp.to_string()
+        } else {
+            format!("{stamp}-{n}")
+        };
+        let dest = base.join(dir).join(&rel);
+        if !dest.exists() {
+            fs::create_dir_all(dest.parent().expect("has parent"))
+                .map_err(|e| io(&dest, "create folder for", e))?;
+            fs::copy(path, &dest).map_err(|e| io(path, "back up", e))?;
+            return Ok(base.join(
+                dest.strip_prefix(&base)
+                    .unwrap()
+                    .components()
+                    .next()
+                    .unwrap(),
+            ));
+        }
+        n += 1;
+    }
+}
+
+/// Write via a temp file in the same folder, then rename.
+fn write_atomic(path: &Path, content: &str) -> Result<(), CmdError> {
+    let parent = path.parent().expect("has parent");
+    fs::create_dir_all(parent).map_err(|e| io(parent, "create folder", e))?;
+    let tmp = parent.join(format!(
+        ".{}.estado-tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    fs::write(&tmp, content).map_err(|e| io(&tmp, "write", e))?;
+    if let Ok(meta) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io(path, "replace", e)
+    })
+}
+
+/// Apply the ops of one target. Nothing is written unless every op can be planned first.
+pub fn apply(ops: &[Op], home: &Path, stamp: &str, dry_run: bool) -> Result<Report, CmdError> {
+    let mut report = Report::default();
+    let mut plans = Vec::new();
+    for op in ops {
+        match plan(op)? {
+            Ok(p) => plans.push(p),
+            Err(msg) => {
+                report.errors.push(msg);
+                report.failed = true;
+            }
+        }
+    }
+    if report.failed {
+        return Ok(report);
+    }
+    let mut backup_dirs: Vec<PathBuf> = Vec::new();
+    let note_backup = |d: PathBuf, dirs: &mut Vec<PathBuf>| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    for p in plans {
+        match p {
+            Plan::Write { path, old, new } => {
+                if old.as_deref() == Some(new.as_str()) {
+                    report
+                        .messages
+                        .push(format!("unchanged  {}", path.display()));
+                    continue;
+                }
+                let verb = if old.is_some() { "updated" } else { "created" };
+                if dry_run {
+                    report
+                        .messages
+                        .push(format!("would be {verb}  {}", path.display()));
+                    report
+                        .messages
+                        .push(diff(&path, old.as_deref().unwrap_or(""), &new));
+                    continue;
+                }
+                if old.is_some() {
+                    let d = backup(&path, home, stamp)?;
+                    note_backup(d, &mut backup_dirs);
+                }
+                write_atomic(&path, &new)?;
+                report.messages.push(format!("{verb}  {}", path.display()));
+            }
+            Plan::Remove { path } => {
+                if path.as_os_str().is_empty() || !path.exists() {
+                    continue;
+                }
+                let mut files = Vec::new();
+                files_under(&path, &mut files);
+                if dry_run {
+                    report
+                        .messages
+                        .push(format!("would be removed  {}", path.display()));
+                    for f in &files {
+                        let old = fs::read_to_string(f).unwrap_or_default();
+                        report.messages.push(diff(f, &old, ""));
+                    }
+                    continue;
+                }
+                for f in &files {
+                    let d = backup(f, home, stamp)?;
+                    note_backup(d, &mut backup_dirs);
+                }
+                if path.is_dir() {
+                    fs::remove_dir_all(&path).map_err(|e| io(&path, "remove", e))?;
+                } else {
+                    fs::remove_file(&path).map_err(|e| io(&path, "remove", e))?;
+                }
+                report.messages.push(format!("removed  {}", path.display()));
+            }
+        }
+    }
+    for d in backup_dirs {
+        report.messages.push(format!("backup  {}", d.display()));
+    }
+    Ok(report)
+}

@@ -1,5 +1,6 @@
 use clap::Parser;
 use estado::cli::{Cli, Cmd};
+use estado::install::{self, Target};
 use estado::store::{CmdError, Store};
 use estado::tui::project::Start;
 use estado::{clock, commands, git, hook, import, project, registry, status, tui};
@@ -31,7 +32,9 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             return init(&target);
         }
         Some(Cmd::All) => return all(),
-        Some(c @ (Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
+        Some(Cmd::Install(a)) => return install_cmd(*a, true),
+        Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
+        Some(c @ Cmd::Hook { .. }) => {
             let verb = format!("{c:?}");
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
@@ -164,4 +167,55 @@ fn run_hook(agent: &str, event: &str) {
         let _ = so.write_all(text.as_bytes());
         let _ = so.flush();
     }
+}
+
+/// `estado install` / `uninstall`. Codex and Antigravity are not supported until Task 14.
+fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdError> {
+    let home = registry::home().ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
+    let mut targets = Vec::new();
+    if a.claude {
+        targets.push(Target::Claude);
+    }
+    if a.codex {
+        targets.push(Target::Codex);
+    }
+    if a.antigravity {
+        targets.push(Target::Antigravity);
+    }
+    if targets.is_empty() {
+        targets = install::detect(&home);
+    }
+    if targets.is_empty() {
+        return Err(CmdError::Usage(
+            "no agents found (~/.claude, ~/.codex, ~/.gemini); name one with --claude".into(),
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| CmdError::Io(format!("cannot find the estado binary: {e}")))?;
+    let stamp = clock::now().strftime("%Y%m%d-%H%M%S").to_string();
+    let mut failed = false;
+    for t in targets {
+        let ops = if installing {
+            install::install_ops(t, &home, &exe)
+        } else {
+            install::uninstall_ops(t, &home)
+        };
+        if ops.is_empty() {
+            println!("{}: not supported yet; skipped", t.name());
+            continue;
+        }
+        println!("{}:", t.name());
+        let report = install::apply(&ops, &home, &stamp, a.dry_run)?;
+        for m in &report.messages {
+            println!("{m}");
+        }
+        for e in &report.errors {
+            eprintln!("estado: {e}");
+        }
+        failed |= report.failed;
+    }
+    if failed {
+        return Err(CmdError::Io("some targets were skipped".into()));
+    }
+    Ok(())
 }

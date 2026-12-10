@@ -349,7 +349,7 @@ fn init_registers_project_and_tolerates_readonly_home() {
 }
 
 #[test]
-fn init_refuses_home_and_stubs_exit_2() {
+fn init_refuses_home_and_install_needs_agent_exit_2() {
     let d = tempfile::tempdir().unwrap();
     let home = d.path().canonicalize().unwrap();
     estado(&home, &home)
@@ -369,7 +369,7 @@ fn init_refuses_home_and_stubs_exit_2() {
         .arg("install")
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("not implemented yet"));
+        .stderr(predicates::str::contains("no agents found"));
     // No verb, no terminal, no project: the same usage error as `status`.
     estado(&home, &home)
         .assert()

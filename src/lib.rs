@@ -8,6 +8,7 @@ pub mod git;
 pub mod hook;
 pub mod ids;
 pub mod import;
+pub mod install;
 pub mod project;
 pub mod registry;
 pub mod replay;
