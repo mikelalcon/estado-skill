@@ -34,7 +34,7 @@ pub struct Delivery {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Project,
-    Timeline,
+    Timeline(usize),
     Plans,
     PastPlan(usize),
 }
@@ -141,6 +141,16 @@ fn task_right(plan: &Plan, t: &Task, v: &ProjectView) -> String {
     parts.join(" ")
 }
 
+/// True when the view shows a plan that is not the board's current one.
+fn is_past(v: &ProjectView) -> bool {
+    v.plan + 1 < v.board.plans.len()
+}
+
+/// True when the log should be re-read: at least `POLL` since the last check.
+fn poll_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= POLL
+}
+
 /// The OPEN QUESTIONS block, cut to `max_h` lines with a `… N more` row when it does not fit.
 fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<Line<'static>> {
     let Some(plan) = v.board.plans.get(v.plan) else {
@@ -163,7 +173,12 @@ fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<Line<'stat
             )
         })
         .collect();
-    let mut out = vec![Line::styled("❓ OPEN QUESTIONS", HEAD)];
+    let title = if is_past(v) {
+        "❓ QUESTIONS LEFT OPEN WHEN THIS PLAN ENDED"
+    } else {
+        "❓ OPEN QUESTIONS"
+    };
+    let mut out = vec![Line::styled(title, HEAD)];
     if rows.len() + 2 > max_h {
         let keep = max_h.saturating_sub(2);
         let more = rows.len() - keep;
@@ -269,11 +284,13 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         .get(v.plan)
         .map(Plan::counts)
         .unwrap_or_default();
+    let title = if is_past(v) {
+        format!("estado · {} · plan {} (read-only)", v.name, v.plan + 1)
+    } else {
+        format!("estado · {}", v.name)
+    };
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
-    f.render_widget(
-        Paragraph::new(row(&format!("estado · {}", v.name), &right, w, HEAD)),
-        rows[0],
-    );
+    f.render_widget(Paragraph::new(row(&title, &right, w, HEAD)), rows[0]);
 
     f.render_widget(Paragraph::new(questions), rows[1]);
 
@@ -284,10 +301,14 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     if let Some(r) = resume {
         f.render_widget(Paragraph::new(r), rows[3]);
     }
-    let footer = fit(
-        "[t] timeline  [p] past plans  [a] all projects  [q] quit",
-        w,
-    );
+    let footer = if is_past(v) {
+        fit("[Esc] back  [t] timeline  [q] quit", w)
+    } else {
+        fit(
+            "[t] timeline  [p] past plans  [a] all projects  [q] quit",
+            w,
+        )
+    };
     f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
 }
 
@@ -413,8 +434,8 @@ impl App {
         match self.screen {
             Screen::Project => render_project(f, area, &self.view(self.last_plan())),
             Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
-            Screen::Timeline => {
-                if let Some(p) = self.board.plans.get(self.last_plan()) {
+            Screen::Timeline(i) => {
+                if let Some(p) = self.board.plans.get(i) {
                     timeline::render_timeline(f, area, p, self.scroll);
                 }
             }
@@ -439,10 +460,10 @@ impl App {
         let max = match self.screen {
             Screen::Project => max_scroll(&self.view(self.last_plan()), area),
             Screen::PastPlan(i) => max_scroll(&self.view(i), area),
-            Screen::Timeline => self
+            Screen::Timeline(i) => self
                 .board
                 .plans
-                .get(self.last_plan())
+                .get(i)
                 .map_or(0, |p| timeline::max_scroll(p, area)),
             Screen::Plans => 0,
         };
@@ -454,6 +475,7 @@ impl App {
             KeyCode::Esc => match self.screen {
                 Screen::Project => return true,
                 Screen::PastPlan(_) => self.go(Screen::Plans),
+                Screen::Timeline(i) if i < self.last_plan() => self.go(Screen::PastPlan(i)),
                 _ => self.go(Screen::Project),
             },
             _ if self.screen == Screen::Plans && (down || up) => {
@@ -466,11 +488,22 @@ impl App {
             }
             KeyCode::Enter if self.screen == Screen::Plans => {
                 let i = self.selected.min(self.last_plan());
-                self.go(Screen::PastPlan(i));
+                // The current plan opens as the live project screen.
+                if i < self.last_plan() {
+                    self.go(Screen::PastPlan(i));
+                } else {
+                    self.go(Screen::Project);
+                }
             }
             _ if down => self.scroll = (self.scroll + 1).min(max),
             _ if up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Char('t') => self.go(Screen::Timeline),
+            KeyCode::Char('t') => {
+                let i = match self.screen {
+                    Screen::PastPlan(i) => i,
+                    _ => self.last_plan(),
+                };
+                self.go(Screen::Timeline(i));
+            }
             KeyCode::Char('p') => {
                 self.selected = self.last_plan();
                 self.go(Screen::Plans);
@@ -503,7 +536,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
             }
         }
         // Held keys and resize streams must not starve the log refresh.
-        if app.last_poll.elapsed() >= POLL {
+        if poll_due(app.last_poll, Instant::now()) {
             app.last_poll = Instant::now();
             if app.poll_log() {
                 dirty = true;
@@ -701,6 +734,123 @@ mod tests {
             s[..s.find(needle).unwrap()].width()
         };
         assert_eq!(col("title9"), col("title10"), "{l:#?}");
+    }
+
+    const TWO_PLANS: &str = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"oldtask\"\n\
+2026-12-10T15:00:30+00:00 OPEN_QUESTION Q1 1 \"Left open?\"\n\
+2026-12-10T15:01:00+00:00 CLEAN_TASKS \"fresh\"\n\
+2026-12-10T15:03:00+00:00 NEW_TASK 2 \"newtask\"\n";
+
+    fn app_with(log: &str) -> (tempfile::TempDir, App) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(".estado");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("log"), log).unwrap();
+        let app = App::new(Start::Project(d.path().to_path_buf())).unwrap();
+        (d, app)
+    }
+
+    fn press(app: &mut App, c: KeyCode) -> bool {
+        app.key(
+            KeyEvent::new(c, KeyModifiers::NONE),
+            Rect::new(0, 0, 80, 20),
+        )
+    }
+
+    fn screen_lines(app: &App) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        lines(t.backend().buffer())
+    }
+
+    #[test]
+    fn key_flow_between_screens() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        assert_eq!(app.screen, Screen::Project);
+        assert!(!press(&mut app, KeyCode::Char('p')));
+        assert_eq!((app.screen, app.selected), (Screen::Plans, 1));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, 1, "clamped at the last plan");
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.selected, 0, "clamped at the first plan");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+        let l = screen_lines(&app);
+        assert!(l.iter().any(|s| s.contains("oldtask")), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains("newtask")), "{l:#?}");
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Plans);
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Project);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Timeline(1));
+        let l = screen_lines(&app);
+        assert!(l.iter().any(|s| s.contains("plan 2 timeline")), "{l:#?}");
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Project);
+        assert!(press(&mut app, KeyCode::Esc), "Esc on the project quits");
+    }
+
+    #[test]
+    fn timeline_from_past_plan_shows_that_plan() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Timeline(0));
+        let l = screen_lines(&app);
+        assert!(l.iter().any(|s| s.contains("plan 1 timeline")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("oldtask")), "{l:#?}");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+    }
+
+    #[test]
+    fn enter_on_current_plan_opens_live_project() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Project);
+    }
+
+    #[test]
+    fn past_plan_is_labeled_read_only() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        let live = screen_lines(&app);
+        assert!(!live[0].contains("read-only"), "{live:#?}");
+        assert!(live.last().unwrap().contains("[p] past plans"));
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        let l = screen_lines(&app);
+        assert!(
+            l[0].contains("estado · ") && l[0].contains("plan 1 (read-only)"),
+            "{l:#?}"
+        );
+        assert!(
+            l.iter()
+                .any(|s| s.contains("QUESTIONS LEFT OPEN WHEN THIS PLAN ENDED")),
+            "{l:#?}"
+        );
+        assert!(!l.iter().any(|s| s.contains("❓ OPEN QUESTIONS")), "{l:#?}");
+        let f = l.last().unwrap();
+        assert!(
+            f.contains("[Esc] back  [t] timeline  [q] quit") && !f.contains("[a]"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn poll_due_after_interval() {
+        let t0 = Instant::now();
+        assert!(!poll_due(t0, t0));
+        assert!(!poll_due(t0, t0 + POLL - Duration::from_millis(1)));
+        assert!(poll_due(t0, t0 + POLL));
+        assert!(!poll_due(t0 + POLL, t0), "clock going backwards is not due");
     }
 
     #[test]

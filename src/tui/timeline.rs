@@ -72,7 +72,7 @@ pub(crate) fn render_timeline_in(
         Constraint::Length(1),
     ])
     .split(area);
-    let head = fit(&format!("estado · timeline · plan {}", plan.number), w);
+    let head = fit(&format!("estado · plan {} timeline", plan.number), w);
     f.render_widget(Paragraph::new(Line::styled(head, HEAD)), rows[0]);
     let scroll = scroll.min(max_scroll(plan, area));
     f.render_widget(
