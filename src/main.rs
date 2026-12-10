@@ -34,11 +34,6 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         Some(Cmd::All) => return all(),
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
         Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
-        Some(c @ Cmd::Hook { .. }) => {
-            let verb = format!("{c:?}");
-            let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
-            return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
-        }
         None => return viewer(cli, &cwd),
         Some(c) => c,
     };
@@ -51,8 +46,9 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         return print_status(&root, *full, home);
     }
     if let Cmd::Import { file, note } = cmd {
+        // A missing or unreadable input file is bad input, not a write failure.
         let text = std::fs::read_to_string(file)
-            .map_err(|e| CmdError::Io(format!("cannot read {}: {e}", file.display())))?;
+            .map_err(|e| CmdError::Usage(format!("cannot read {}: {e}", file.display())))?;
         let note = note.as_deref().unwrap_or(import::DEFAULT_NOTE);
         let out = import::import(&Store::new(root), &text, note, &clock::now())?;
         println!("{}", out.stdout);

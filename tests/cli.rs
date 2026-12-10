@@ -392,3 +392,12 @@ fn no_tty_prints_status() {
     let out = common::ok(&root, &home, &[]);
     assert!(out.starts_with("estado · "), "{out}");
 }
+
+#[test]
+fn relative_project_flag_finds_the_root() {
+    let (_d, root, home) = project();
+    std::fs::create_dir_all(root.join("s")).unwrap();
+    let parent = root.parent().unwrap();
+    let out = ok(parent, &home, &["-C", "proj/s", "status"]);
+    assert!(out.starts_with("estado · proj"), "{out}");
+}

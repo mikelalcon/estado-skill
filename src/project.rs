@@ -37,6 +37,11 @@ fn map_worktree(path: &Path) -> Option<PathBuf> {
     let gitdir = top.join(gd); // absolute `gd` replaces `top`
     let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
     let main_git = fs::canonicalize(gitdir.join(common.trim())).ok()?;
+    // A bare repo has no main worktree: its parent folder is just wherever the
+    // repo lives, so leave the linked worktree unmapped (it is its own root).
+    if main_git.file_name()? != ".git" {
+        return None;
+    }
     let main_root = main_git.parent()?;
     let rel = path.strip_prefix(top).ok()?;
     Some(main_root.join(rel))
@@ -66,7 +71,22 @@ pub fn find_root(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 /// Create `.estado/` layout (idempotent); returns the canonical root.
 pub fn init(path: &Path) -> io::Result<PathBuf> {
-    let root = fs::canonicalize(main_worktree_path(path))?;
+    let mapped = main_worktree_path(path);
+    let root = fs::canonicalize(&mapped).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound && mapped != absolutize(path) {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "this folder exists only in a linked git worktree, and estado keeps the log \
+                     in the main worktree ({} does not exist); run `estado init` in a folder \
+                     that exists there",
+                    mapped.display()
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
     let e = root.join(DIR);
     fs::create_dir_all(e.join("turn"))?;
     create_if_missing(&e.join(".gitignore"), "*\n")?;
@@ -175,6 +195,81 @@ mod tests {
     }
 
     #[test]
+    fn bare_repo_worktree_is_its_own_root() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("other")).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args([
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        git(&base, &["init", "-q", "seed"]);
+        git(
+            &base.join("seed"),
+            &["commit", "-q", "--allow-empty", "-m", "i"],
+        );
+        git(&base, &["clone", "-q", "--bare", "seed", "proj.git"]);
+        git(
+            &base.join("proj.git"),
+            &["worktree", "add", "-q", "../proj-main", "HEAD"],
+        );
+        let wt = base.join("proj-main");
+        assert_eq!(init(&wt).unwrap(), wt);
+        assert!(!base.join(DIR).exists());
+        assert_eq!(find_root(&base.join("other"), None), None);
+        assert_eq!(find_root(&wt, None), Some(wt.clone()));
+    }
+
+    #[test]
+    fn init_in_worktree_only_folder_explains() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let main = base.join("main");
+        fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&main)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&["worktree", "add", "-q", "../wt", "-b", "wt"]);
+        fs::create_dir_all(base.join("wt/only_here")).unwrap();
+        let e = init(&base.join("wt/only_here")).unwrap_err();
+        assert!(e.to_string().contains("linked git worktree"), "{e}");
+    }
+
+    #[test]
     fn find_root_stops_at_symlinked_home() {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
@@ -198,17 +293,5 @@ mod tests {
         assert_eq!(absolutize_in(Path::new("."), cwd), Path::new("/a/b/."));
         assert_eq!(absolutize_in(Path::new("x/y"), cwd), Path::new("/a/b/x/y"));
         assert_eq!(absolutize_in(Path::new("/z"), cwd), Path::new("/z"));
-    }
-
-    #[test]
-    fn find_root_accepts_relative_start() {
-        // cwd is the crate dir under test; build a relative path from it.
-        let cwd = std::env::current_dir().unwrap();
-        let d = tempfile::tempdir_in(&cwd).unwrap();
-        let root = init(&d.path().join("")).unwrap();
-        fs::create_dir_all(root.join("s")).unwrap();
-        let rel = Path::new(d.path().file_name().unwrap()).join("s");
-        assert!(rel.is_relative());
-        assert_eq!(find_root(&rel, None), Some(root));
     }
 }

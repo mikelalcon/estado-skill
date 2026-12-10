@@ -13,12 +13,14 @@ fn file(home: &Path) -> PathBuf {
 }
 
 pub fn list(home: &Path) -> Vec<PathBuf> {
-    fs::read_to_string(file(home))
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(PathBuf::from)
-        .collect()
+    let mut out: Vec<PathBuf> = Vec::new();
+    for l in fs::read_to_string(file(home)).unwrap_or_default().lines() {
+        let p = PathBuf::from(l);
+        if !l.trim().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Returns true if the project was newly registered.
@@ -60,7 +62,11 @@ mod tests {
         assert!(add(h, &p).unwrap());
         assert!(!add(h, &p).unwrap());
         assert_eq!(list(h), vec![p.clone()]);
+        fs::write(file(h), "/some/proj\n/other\n/some/proj\n").unwrap();
+        assert_eq!(list(h), vec![p.clone(), PathBuf::from("/other")]);
         forget(h, &p).unwrap();
+        assert_eq!(list(h), vec![PathBuf::from("/other")]);
+        forget(h, Path::new("/other")).unwrap();
         assert!(list(h).is_empty());
     }
 }

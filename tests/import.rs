@@ -118,12 +118,12 @@ fn old_timestamps_warn() {
 }
 
 #[test]
-fn missing_file_exits_3() {
+fn missing_file_exits_2() {
     let (_d, root, home) = project();
     let o = estado(&root, &home)
         .args(["import", "nope.txt"])
         .assert()
-        .code(3);
+        .code(2);
     assert!(String::from_utf8_lossy(&o.get_output().stderr).contains("nope.txt"));
 }
 
