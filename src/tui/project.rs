@@ -14,6 +14,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::glyphs::{self, ago, fit};
+use super::{plans, timeline};
 use crate::event::Stall;
 use crate::ids::TaskId;
 use crate::replay::{Board, Plan, Status, Task};
@@ -30,6 +31,14 @@ pub struct Delivery {
     pub pr: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    Project,
+    Timeline,
+    Plans,
+    PastPlan(usize),
+}
+
 pub enum Start {
     Project(PathBuf),
     All,
@@ -43,6 +52,7 @@ pub struct ProjectView<'a> {
     pub git_repo: bool,
     pub now: jiff::Timestamp,
     pub scroll: u16,
+    pub home: Option<PathBuf>,
 }
 
 /// Delivery markers per visible task. A false answer from git is not remembered across
@@ -75,13 +85,19 @@ pub fn delivery_for(
 const HEAD: Style = Style::new().add_modifier(Modifier::BOLD);
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-/// `left` padded so `right` sits at the right edge; `left` is cut first.
+/// `left` padded so `right` sits at the right edge. The left text keeps at least 40% of the
+/// width; a longer right text is cut with `…` instead of dropped.
 fn row(left: &str, right: &str, width: usize, style: Style) -> Line<'static> {
-    let rw = right.width();
-    let (left, right) = if right.is_empty() || rw + 3 > width {
-        (fit(left, width), String::new())
+    let right_max = width.saturating_sub(width * 40 / 100 + 1);
+    let right = if right.is_empty() || right_max == 0 {
+        String::new()
     } else {
-        (fit(left, width - rw - 1), right.to_string())
+        fit(right, right_max)
+    };
+    let left = if right.is_empty() {
+        fit(left, width)
+    } else {
+        fit(left, width - right.width() - 1)
     };
     let pad = width.saturating_sub(left.width() + right.width());
     let mut spans = vec![Span::styled(left, style)];
@@ -125,30 +141,68 @@ fn task_right(plan: &Plan, t: &Task, v: &ProjectView) -> String {
     parts.join(" ")
 }
 
+/// The OPEN QUESTIONS block, cut to `max_h` lines with a `… N more` row when it does not fit.
+fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<Line<'static>> {
+    let Some(plan) = v.board.plans.get(v.plan) else {
+        return Vec::new();
+    };
+    let open = plan.open_questions();
+    if open.is_empty() || max_h < 2 {
+        return Vec::new();
+    }
+    let mut rows: Vec<Line<'static>> = open
+        .iter()
+        .map(|q| {
+            let task = q.task.map(|t| format!("task {t} · ")).unwrap_or_default();
+            let right = format!("{task}{}", ago(q.asked, v.now));
+            row(
+                &format!("  {}  {}", q.q, q.text),
+                &right,
+                width,
+                Style::new(),
+            )
+        })
+        .collect();
+    let mut out = vec![Line::styled("❓ OPEN QUESTIONS", HEAD)];
+    if rows.len() + 2 > max_h {
+        let keep = max_h.saturating_sub(2);
+        let more = rows.len() - keep;
+        rows.truncate(keep);
+        out.extend(rows);
+        out.push(Line::styled(format!("  … {more} more"), DIM));
+    } else {
+        out.extend(rows);
+        out.push(Line::raw(""));
+    }
+    out
+}
+
+fn id_width<'a>(ids: impl Iterator<Item = &'a Task>) -> usize {
+    ids.map(|t| t.id.to_string().width()).max().unwrap_or(0)
+}
+
+/// Tasks, decisions: the part that scrolls.
 fn body_lines(v: &ProjectView, width: usize) -> Vec<Line<'static>> {
     let Some(plan) = v.board.plans.get(v.plan) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let open = plan.open_questions();
-    if !open.is_empty() {
-        out.push(Line::styled("❓ OPEN QUESTIONS", HEAD));
-        for q in open {
-            let task = q.task.map(|t| format!("task {t} · ")).unwrap_or_default();
-            let right = format!("{task}{}", ago(q.asked, v.now));
-            out.push(row(
-                &format!("  {}  {}", q.q, q.text),
-                &right,
-                width,
-                Style::new(),
-            ));
-        }
-        out.push(Line::raw(""));
-    }
     out.push(Line::styled("TASKS", HEAD));
-    for t in plan.visible_tasks() {
-        let indent = if t.id.is_sub() { "    " } else { "  " };
-        let left = format!("{indent}{} {} {}", glyphs::status(t.status), t.id, t.title);
+    let tasks = plan.visible_tasks();
+    let top_w = id_width(tasks.iter().copied().filter(|t| !t.id.is_sub()));
+    let sub_w = id_width(tasks.iter().copied().filter(|t| t.id.is_sub()));
+    for t in tasks {
+        let (indent, idw) = if t.id.is_sub() {
+            ("    ", sub_w)
+        } else {
+            ("  ", top_w)
+        };
+        let left = format!(
+            "{indent}{} {:<idw$} {}",
+            glyphs::status(t.status),
+            t.id.to_string(),
+            t.title
+        );
         let style = match t.status {
             Status::Done | Status::Cancelled => DIM,
             _ => Style::new(),
@@ -173,7 +227,7 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<Line<'static>> {
 
 fn resume_line(v: &ProjectView, width: usize) -> Option<Line<'static>> {
     let s = v.board.plans.get(v.plan)?.sessions.last()?;
-    let cmd = status::resume_command(s, registry::home().as_deref());
+    let cmd = status::resume_command(s, v.home.as_deref());
     Some(Line::styled(fit(&format!("▶ resume: {cmd}"), width), HEAD))
 }
 
@@ -181,9 +235,14 @@ fn max_body_scroll(lines: usize, height: u16) -> u16 {
     lines.saturating_sub(height as usize).min(u16::MAX as usize) as u16
 }
 
+fn question_height(v: &ProjectView, width: usize, area_h: u16) -> u16 {
+    question_lines(v, width, area_h as usize / 2).len() as u16
+}
+
 /// How far the body can scroll in `area`.
 pub fn max_scroll(v: &ProjectView, area: Rect) -> u16 {
-    let extra = 2 + u16::from(resume_line(v, 1).is_some());
+    let q = question_height(v, area.width as usize, area.height);
+    let extra = 2 + q + u16::from(resume_line(v, 1).is_some());
     let h = area.height.saturating_sub(extra);
     max_body_scroll(body_lines(v, area.width as usize).len(), h)
 }
@@ -194,8 +253,10 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     }
     let w = area.width as usize;
     let resume = resume_line(v, w);
+    let questions = question_lines(v, w, area.height as usize / 2);
     let rows = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(questions.len() as u16),
         Constraint::Min(0),
         Constraint::Length(u16::from(resume.is_some())),
         Constraint::Length(1),
@@ -214,18 +275,20 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         rows[0],
     );
 
+    f.render_widget(Paragraph::new(questions), rows[1]);
+
     let lines = body_lines(v, w);
-    let scroll = v.scroll.min(max_body_scroll(lines.len(), rows[1].height));
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), rows[1]);
+    let scroll = v.scroll.min(max_body_scroll(lines.len(), rows[2].height));
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), rows[2]);
 
     if let Some(r) = resume {
-        f.render_widget(Paragraph::new(r), rows[2]);
+        f.render_widget(Paragraph::new(r), rows[3]);
     }
     let footer = fit(
         "[t] timeline  [p] past plans  [a] all projects  [q] quit",
         w,
     );
-    f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[3]);
+    f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
 }
 
 fn log_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
@@ -254,6 +317,9 @@ struct App {
     scroll: u16,
     stamp: Option<(u64, std::time::SystemTime)>,
     last_delivery: Instant,
+    last_poll: Instant,
+    screen: Screen,
+    selected: usize,
 }
 
 impl App {
@@ -269,6 +335,9 @@ impl App {
             scroll: 0,
             stamp: None,
             last_delivery: Instant::now(),
+            last_poll: Instant::now(),
+            screen: Screen::Project,
+            selected: 0,
         };
         if let Start::Project(root) = start {
             app.name = project::name(&root);
@@ -316,24 +385,46 @@ impl App {
         false
     }
 
-    fn view(&self) -> ProjectView<'_> {
+    fn view(&self, plan: usize) -> ProjectView<'_> {
+        let current = plan + 1 == self.board.plans.len();
         ProjectView {
             name: &self.name,
             board: &self.board,
-            plan: self.board.plans.len().saturating_sub(1),
+            plan,
             delivery: &self.delivery,
-            git_repo: self.git_repo,
+            // Delivery markers are only tracked for the current plan.
+            git_repo: self.git_repo && current,
             now: clock::now().timestamp(),
             scroll: self.scroll,
+            home: registry::home(),
         }
+    }
+
+    fn last_plan(&self) -> usize {
+        self.board.plans.len().saturating_sub(1)
     }
 
     fn draw(&self, f: &mut Frame) {
         if self.store.is_none() {
             render_all_placeholder(f);
-        } else {
-            render_project(f, f.area(), &self.view());
+            return;
         }
+        let area = f.area();
+        match self.screen {
+            Screen::Project => render_project(f, area, &self.view(self.last_plan())),
+            Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
+            Screen::Timeline => {
+                if let Some(p) = self.board.plans.get(self.last_plan()) {
+                    timeline::render_timeline(f, area, p, self.scroll);
+                }
+            }
+            Screen::Plans => plans::render_plans(f, area, &self.board, self.selected),
+        }
+    }
+
+    fn go(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.scroll = 0;
     }
 
     /// Returns true to quit.
@@ -341,18 +432,50 @@ impl App {
         if k.kind != KeyEventKind::Press {
             return false;
         }
-        let max = if self.store.is_some() {
-            max_scroll(&self.view(), area)
-        } else {
-            0
+        if self.store.is_none() {
+            return matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
+                || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
+        }
+        let max = match self.screen {
+            Screen::Project => max_scroll(&self.view(self.last_plan()), area),
+            Screen::PastPlan(i) => max_scroll(&self.view(i), area),
+            Screen::Timeline => self
+                .board
+                .plans
+                .get(self.last_plan())
+                .map_or(0, |p| timeline::max_scroll(p, area)),
+            Screen::Plans => 0,
         };
+        let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
+        let up = matches!(k.code, KeyCode::Char('k') | KeyCode::Up);
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
-            KeyCode::Char('j') | KeyCode::Down => self.scroll = (self.scroll + 1).min(max),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            // Timeline, past plans and all projects arrive in Tasks 10 and 11.
-            KeyCode::Char('t' | 'p' | 'a') => {}
+            KeyCode::Esc => match self.screen {
+                Screen::Project => return true,
+                Screen::PastPlan(_) => self.go(Screen::Plans),
+                _ => self.go(Screen::Project),
+            },
+            _ if self.screen == Screen::Plans && (down || up) => {
+                let last = self.last_plan();
+                self.selected = if down {
+                    (self.selected + 1).min(last)
+                } else {
+                    self.selected.saturating_sub(1)
+                };
+            }
+            KeyCode::Enter if self.screen == Screen::Plans => {
+                let i = self.selected.min(self.last_plan());
+                self.go(Screen::PastPlan(i));
+            }
+            _ if down => self.scroll = (self.scroll + 1).min(max),
+            _ if up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Char('t') => self.go(Screen::Timeline),
+            KeyCode::Char('p') => {
+                self.selected = self.last_plan();
+                self.go(Screen::Plans);
+            }
+            // The all projects screen arrives in Task 11.
             _ => {}
         }
         false
@@ -378,8 +501,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
                 Event::Resize(..) => dirty = true,
                 _ => {}
             }
-        } else if app.poll_log() {
-            dirty = true;
+        }
+        // Held keys and resize streams must not starve the log refresh.
+        if app.last_poll.elapsed() >= POLL {
+            app.last_poll = Instant::now();
+            if app.poll_log() {
+                dirty = true;
+            }
         }
     }
 }
@@ -426,6 +554,10 @@ mod tests {
     }
 
     fn draw(log: &str, w: u16, h: u16, git_repo: bool) -> Vec<String> {
+        draw_scroll(log, w, h, git_repo, 0)
+    }
+
+    fn draw_scroll(log: &str, w: u16, h: u16, git_repo: bool, scroll: u16) -> Vec<String> {
         let board = replay(&parse_all(log));
         let mut cache = HashMap::new();
         let dir = std::env::temp_dir();
@@ -437,7 +569,8 @@ mod tests {
             delivery: &delivery,
             git_repo,
             now: "2026-12-10T15:12:03Z".parse().unwrap(),
-            scroll: 0,
+            scroll,
+            home: None,
         };
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
@@ -490,6 +623,84 @@ mod tests {
         let l = draw(&log, 40, 12, true);
         assert!(l.iter().all(|s| s.width() <= 40), "{l:#?}");
         assert!(find(&l, "⬜ 1").ends_with('…'), "{l:#?}");
+    }
+
+    fn many_tasks_log(n: usize) -> String {
+        let mut log = String::from("# estado log v1\n");
+        for i in 1..=n {
+            log.push_str(&format!(
+                "2026-12-10T15:00:{i:02}+00:00 NEW_TASK {i} \"task number {i}\"\n"
+            ));
+        }
+        log.push_str("2026-12-10T15:10:00+00:00 OPEN_QUESTION Q1 1 \"Pinned question?\"\n");
+        log
+    }
+
+    #[test]
+    fn open_questions_stay_pinned_when_scrolling() {
+        let log = many_tasks_log(30);
+        let l = draw_scroll(&log, 60, 14, true, 0);
+        assert!(l.iter().any(|s| s.contains("Pinned question?")), "{l:#?}");
+        let board = replay(&parse_all(&log));
+        let delivery = HashMap::new();
+        let v = ProjectView {
+            name: "x",
+            board: &board,
+            plan: 0,
+            delivery: &delivery,
+            git_repo: true,
+            now: "2026-12-10T15:12:03Z".parse().unwrap(),
+            scroll: 0,
+            home: None,
+        };
+        let max = max_scroll(&v, Rect::new(0, 0, 60, 14));
+        assert!(max > 0);
+        let l = draw_scroll(&log, 60, 14, true, max);
+        assert!(l.iter().any(|s| s.contains("OPEN QUESTIONS")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("Pinned question?")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("task number 30")), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains("task number 1 ")), "{l:#?}");
+    }
+
+    #[test]
+    fn many_open_questions_are_capped_with_more_row() {
+        let mut log = String::from("# estado log v1\n2026-12-10T15:00:00+00:00 NEW_TASK 1 \"A\"\n");
+        for q in 1..=10 {
+            log.push_str(&format!(
+                "2026-12-10T15:01:{q:02}+00:00 OPEN_QUESTION Q{q} 1 \"question {q}\"\n"
+            ));
+        }
+        let l = draw(&log, 60, 12, false);
+        assert!(l.iter().any(|s| s.contains("… 6 more")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("TASKS")), "{l:#?}");
+    }
+
+    #[test]
+    fn long_stall_reason_is_truncated_not_dropped() {
+        let reason = "waiting for the upstream maintainers to release a fixed version";
+        let log = format!(
+            "# estado log v1\n2026-12-10T15:00:00+00:00 NEW_TASK 1 \"A rather long task title here\"\n2026-12-10T15:01:00+00:00 TASK_STALLED 1 \"{reason}\"\n"
+        );
+        let l = draw(&log, 50, 10, false);
+        let r = find(&l, "A rather");
+        assert!(r.width() <= 50, "{r}");
+        assert!(r.contains("waiting") && r.ends_with('…'), "{r}");
+    }
+
+    #[test]
+    fn ids_are_padded_so_titles_align() {
+        let mut log = String::from("# estado log v1\n");
+        for i in 1..=10 {
+            log.push_str(&format!(
+                "2026-12-10T15:00:{i:02}+00:00 NEW_TASK {i} \"title{i}\"\n"
+            ));
+        }
+        let l = draw(&log, 60, 20, false);
+        let col = |needle: &str| {
+            let s = find(&l, needle);
+            s[..s.find(needle).unwrap()].width()
+        };
+        assert_eq!(col("title9"), col("title10"), "{l:#?}");
     }
 
     #[test]
