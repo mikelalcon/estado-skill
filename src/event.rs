@@ -1,0 +1,409 @@
+//! Typed events: the meaning of a parsed log entry.
+
+use crate::format::{Entry, Token};
+use crate::ids::{DId, QId, TaskId};
+
+/// Why a task is stalled: waiting for a question, or a free-text reason.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stall {
+    Question(QId),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    NewTask {
+        id: TaskId,
+        title: String,
+    },
+    Rename {
+        id: TaskId,
+        title: String,
+    },
+    Start {
+        id: TaskId,
+    },
+    Progress {
+        id: TaskId,
+        pct: u8,
+        msg: String,
+        slow: Option<String>,
+    },
+    Stall {
+        id: TaskId,
+        on: Stall,
+    },
+    Resume {
+        id: TaskId,
+        msg: Option<String>,
+    },
+    Done {
+        id: TaskId,
+        msg: Option<String>,
+    },
+    Fail {
+        id: TaskId,
+        reason: String,
+    },
+    Cancel {
+        id: TaskId,
+        reason: String,
+    },
+    Delete {
+        id: TaskId,
+        reason: Option<String>,
+    },
+    Committed {
+        id: TaskId,
+        sha: String,
+    },
+    Pushed {
+        id: TaskId,
+        target: String,
+    },
+    Pr {
+        id: TaskId,
+        pr: String,
+    },
+    Clean {
+        reason: Option<String>,
+    },
+    Ask {
+        q: QId,
+        task: Option<TaskId>,
+        text: String,
+    },
+    Answer {
+        q: QId,
+        summary: String,
+    },
+    Retire {
+        q: QId,
+        why: String,
+    },
+    Decide {
+        d: DId,
+        q: Option<QId>,
+        task: Option<TaskId>,
+        text: String,
+    },
+    Session {
+        agent: String,
+        id: String,
+        folder: Option<String>,
+    },
+}
+
+/// Every event spelling the log may contain (spec 5.4).
+pub const EVENT_NAMES: &[&str] = &[
+    "NEW_TASK",
+    "NEW_SUBTASK",
+    "UPDATE_TASK",
+    "UPDATE_SUBTASK",
+    "TASK_STARTED",
+    "SUBTASK_STARTED",
+    "TASK_PROGRESS",
+    "SUBTASK_PROGRESS",
+    "TASK_STALLED",
+    "SUBTASK_STALLED",
+    "TASK_RESUMED",
+    "SUBTASK_RESUMED",
+    "TASK_DONE",
+    "SUBTASK_DONE",
+    "TASK_FAILED",
+    "SUBTASK_FAILED",
+    "TASK_CANCELLED",
+    "SUBTASK_CANCELLED",
+    "DELETE_TASK",
+    "DELETE_SUBTASK",
+    "TASK_COMMITTED",
+    "SUBTASK_COMMITTED",
+    "TASK_PUSHED",
+    "SUBTASK_PUSHED",
+    "TASK_PR",
+    "SUBTASK_PR",
+    "CLEAN_TASKS",
+    "OPEN_QUESTION",
+    "QUESTION_ANSWERED",
+    "QUESTION_RETIRED",
+    "DECISION",
+    "SESSION",
+];
+
+fn word(s: impl ToString) -> Token {
+    Token::Word(s.to_string())
+}
+
+fn text(s: &str) -> Token {
+    Token::Text(s.to_string())
+}
+
+/// Pick the `TASK_X` or `SUBTASK_X` spelling by the id.
+fn pick(id: &TaskId, task: &'static str, sub: &'static str) -> &'static str {
+    if id.is_sub() { sub } else { task }
+}
+
+impl Event {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::NewTask { id, .. } if id.is_sub() => "NEW_SUBTASK",
+            Event::NewTask { .. } => "NEW_TASK",
+            Event::Rename { id, .. } if id.is_sub() => "UPDATE_SUBTASK",
+            Event::Rename { .. } => "UPDATE_TASK",
+            Event::Delete { id, .. } if id.is_sub() => "DELETE_SUBTASK",
+            Event::Delete { .. } => "DELETE_TASK",
+            Event::Start { id } => pick(id, "TASK_STARTED", "SUBTASK_STARTED"),
+            Event::Progress { id, .. } => pick(id, "TASK_PROGRESS", "SUBTASK_PROGRESS"),
+            Event::Stall { id, .. } => pick(id, "TASK_STALLED", "SUBTASK_STALLED"),
+            Event::Resume { id, .. } => pick(id, "TASK_RESUMED", "SUBTASK_RESUMED"),
+            Event::Done { id, .. } => pick(id, "TASK_DONE", "SUBTASK_DONE"),
+            Event::Fail { id, .. } => pick(id, "TASK_FAILED", "SUBTASK_FAILED"),
+            Event::Cancel { id, .. } => pick(id, "TASK_CANCELLED", "SUBTASK_CANCELLED"),
+            Event::Committed { id, .. } => pick(id, "TASK_COMMITTED", "SUBTASK_COMMITTED"),
+            Event::Pushed { id, .. } => pick(id, "TASK_PUSHED", "SUBTASK_PUSHED"),
+            Event::Pr { id, .. } => pick(id, "TASK_PR", "SUBTASK_PR"),
+            Event::Clean { .. } => "CLEAN_TASKS",
+            Event::Ask { .. } => "OPEN_QUESTION",
+            Event::Answer { .. } => "QUESTION_ANSWERED",
+            Event::Retire { .. } => "QUESTION_RETIRED",
+            Event::Decide { .. } => "DECISION",
+            Event::Session { .. } => "SESSION",
+        }
+    }
+
+    pub fn args(&self) -> Vec<Token> {
+        let opt_text = |v: &mut Vec<Token>, o: &Option<String>| {
+            if let Some(s) = o {
+                v.push(text(s));
+            }
+        };
+        match self {
+            Event::NewTask { id, title } | Event::Rename { id, title } => {
+                vec![word(id), text(title)]
+            }
+            Event::Start { id } => vec![word(id)],
+            Event::Progress { id, pct, msg, slow } => {
+                let mut v = vec![word(id), word(format!("{pct}%")), text(msg)];
+                opt_text(&mut v, slow);
+                v
+            }
+            Event::Stall { id, on } => vec![
+                word(id),
+                match on {
+                    Stall::Question(q) => word(q),
+                    Stall::Text(t) => text(t),
+                },
+            ],
+            Event::Resume { id, msg: o } | Event::Done { id, msg: o } => {
+                let mut v = vec![word(id)];
+                opt_text(&mut v, o);
+                v
+            }
+            Event::Delete { id, reason } => {
+                let mut v = vec![word(id)];
+                opt_text(&mut v, reason);
+                v
+            }
+            Event::Fail { id, reason } | Event::Cancel { id, reason } => {
+                vec![word(id), text(reason)]
+            }
+            Event::Committed { id, sha: w }
+            | Event::Pushed { id, target: w }
+            | Event::Pr { id, pr: w } => {
+                vec![word(id), word(w)]
+            }
+            Event::Clean { reason } => {
+                let mut v = vec![];
+                opt_text(&mut v, reason);
+                v
+            }
+            Event::Ask { q, task, text: t } => {
+                let mut v = vec![word(q)];
+                if let Some(task) = task {
+                    v.push(word(task));
+                }
+                v.push(text(t));
+                v
+            }
+            Event::Answer { q, summary: t } | Event::Retire { q, why: t } => {
+                vec![word(q), text(t)]
+            }
+            Event::Decide {
+                d,
+                q,
+                task,
+                text: t,
+            } => {
+                let mut v = vec![word(d)];
+                if let Some(q) = q {
+                    v.push(word(q));
+                }
+                if let Some(task) = task {
+                    v.push(word(task));
+                }
+                v.push(text(t));
+                v
+            }
+            Event::Session { agent, id, folder } => {
+                let mut v = vec![word(agent), word(id)];
+                opt_text(&mut v, folder);
+                v
+            }
+        }
+    }
+
+    /// Interpret an entry. `None` for unknown names or arguments of the wrong shape.
+    pub fn from_entry(e: &Entry) -> Option<Event> {
+        // Both spellings mean the same: fold SUBTASK into TASK.
+        let name = e.event.replacen("SUBTASK", "TASK", 1);
+        let mut a = Args(&e.args);
+        let ev = match name.as_str() {
+            "NEW_TASK" => Event::NewTask {
+                id: a.id()?,
+                title: a.text()?,
+            },
+            "UPDATE_TASK" => Event::Rename {
+                id: a.id()?,
+                title: a.text()?,
+            },
+            "TASK_STARTED" => Event::Start { id: a.id()? },
+            "TASK_PROGRESS" => Event::Progress {
+                id: a.id()?,
+                pct: a.pct()?,
+                msg: a.text()?,
+                slow: a.opt_text(),
+            },
+            "TASK_STALLED" => {
+                let id = a.id()?;
+                let on = match a.q() {
+                    Some(q) => Stall::Question(q),
+                    None => Stall::Text(a.text()?),
+                };
+                Event::Stall { id, on }
+            }
+            "TASK_RESUMED" => Event::Resume {
+                id: a.id()?,
+                msg: a.opt_text(),
+            },
+            "TASK_DONE" => Event::Done {
+                id: a.id()?,
+                msg: a.opt_text(),
+            },
+            "TASK_FAILED" => Event::Fail {
+                id: a.id()?,
+                reason: a.text()?,
+            },
+            "TASK_CANCELLED" => Event::Cancel {
+                id: a.id()?,
+                reason: a.text()?,
+            },
+            "DELETE_TASK" => Event::Delete {
+                id: a.id()?,
+                reason: a.opt_text(),
+            },
+            "TASK_COMMITTED" => Event::Committed {
+                id: a.id()?,
+                sha: a.word()?,
+            },
+            "TASK_PUSHED" => Event::Pushed {
+                id: a.id()?,
+                target: a.word()?,
+            },
+            "TASK_PR" => Event::Pr {
+                id: a.id()?,
+                pr: a.word()?,
+            },
+            "CLEAN_TASKS" => Event::Clean {
+                reason: a.opt_text(),
+            },
+            "OPEN_QUESTION" => Event::Ask {
+                q: a.q()?,
+                task: a.id(),
+                text: a.text()?,
+            },
+            "QUESTION_ANSWERED" => Event::Answer {
+                q: a.q()?,
+                summary: a.text()?,
+            },
+            "QUESTION_RETIRED" => Event::Retire {
+                q: a.q()?,
+                why: a.text()?,
+            },
+            "DECISION" => Event::Decide {
+                d: a.d()?,
+                q: a.q(),
+                task: a.id(),
+                text: a.text()?,
+            },
+            "SESSION" => Event::Session {
+                agent: a.word()?,
+                id: a.word()?,
+                folder: a.opt_text(),
+            },
+            _ => return None,
+        };
+        a.0.is_empty().then_some(ev)
+    }
+}
+
+/// A cursor over the arguments; each `opt`-style accessor consumes only on a shape match.
+struct Args<'a>(&'a [Token]);
+
+impl Args<'_> {
+    fn take<T>(&mut self, f: impl FnOnce(&Token) -> Option<T>) -> Option<T> {
+        let (first, rest) = self.0.split_first()?;
+        let v = f(first)?;
+        self.0 = rest;
+        Some(v)
+    }
+
+    fn word(&mut self) -> Option<String> {
+        self.take(|t| match t {
+            Token::Word(w) => Some(w.clone()),
+            Token::Text(_) => None,
+        })
+    }
+
+    fn text(&mut self) -> Option<String> {
+        self.take(|t| match t {
+            Token::Text(s) => Some(s.clone()),
+            Token::Word(_) => None,
+        })
+    }
+
+    fn opt_text(&mut self) -> Option<String> {
+        self.text()
+    }
+
+    fn word_as<T: std::str::FromStr>(&mut self) -> Option<T> {
+        self.take(|t| match t {
+            Token::Word(w) => w.parse().ok(),
+            Token::Text(_) => None,
+        })
+    }
+
+    fn id(&mut self) -> Option<TaskId> {
+        self.word_as()
+    }
+
+    fn q(&mut self) -> Option<QId> {
+        self.word_as()
+    }
+
+    fn d(&mut self) -> Option<DId> {
+        self.word_as()
+    }
+
+    fn pct(&mut self) -> Option<u8> {
+        self.take(|t| match t {
+            Token::Word(w) => {
+                let digits = w.strip_suffix('%')?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some(digits.parse::<u64>().map_or(100, |n| n.min(100)) as u8)
+            }
+            Token::Text(_) => None,
+        })
+    }
+}
