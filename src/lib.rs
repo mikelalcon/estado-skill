@@ -10,6 +10,7 @@ pub mod ids;
 pub mod import;
 pub mod install;
 pub mod project;
+pub mod recall;
 pub mod registry;
 pub mod replay;
 pub mod status;

@@ -134,6 +134,8 @@ pub enum Cmd {
     Recall {
         q: QId,
     },
+    /// Block until the user recalls a question in the viewer; print what to ask
+    Wait,
     /// Record a decision; prints the new id
     Decide {
         #[arg(num_args = 1..=3, allow_hyphen_values = true, value_name = "[QID] [TASK] TEXT")]

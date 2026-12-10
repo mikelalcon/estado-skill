@@ -485,3 +485,62 @@ fn session_id_with_a_space_is_not_recorded() {
     assert_eq!(hook(&root, &home, "claude", "session-start", &stdin).0, 0);
     assert!(sessions(&root).is_empty(), "{:?}", sessions(&root));
 }
+
+fn recalled_project() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (d, root, home) = project();
+    ok(&root, &home, &["add", "Region index"]);
+    ok(&root, &home, &["ask", "1", "zstd or lz4?"]);
+    ok(&root, &home, &["recall", "Q1"]);
+    (d, root, home)
+}
+
+const Q1_LINE: &str = "The user clicked Q1 in the estado viewer. Ask it again now, in plain words, and wait for the answer: Q1: \"zstd or lz4?\" (task 1 \"Region index\")";
+
+fn delivered(root: &Path) -> usize {
+    log(root)
+        .iter()
+        .filter(|l| l.contains("QUESTION_DELIVERED"))
+        .count()
+}
+
+#[test]
+fn prompt_delivers_a_recalled_question_once() {
+    for (agent, event) in [
+        ("claude", "UserPromptSubmit"),
+        ("codex", "UserPromptSubmit"),
+    ] {
+        let (_d, root, home) = recalled_project();
+        let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+        let (code, out) = hook(&root, &home, agent, "prompt", &stdin);
+        assert_eq!(code, 0);
+        let v = json(&out);
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], event);
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], Q1_LINE);
+        assert_eq!(delivered(&root), 1);
+        let (_, again) = hook(&root, &home, agent, "prompt", &stdin);
+        assert_eq!(again, "");
+        assert_eq!(delivered(&root), 1);
+    }
+    let (_d, root, home) = recalled_project();
+    let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    let (_, out) = hook(&root, &home, "antigravity", "prompt", &stdin);
+    assert_eq!(
+        json(&out)["injectSteps"][0]["systemMessage"]["systemMessage"],
+        Q1_LINE
+    );
+    assert_eq!(delivered(&root), 1);
+}
+
+#[test]
+fn session_start_delivers_and_only_claude_mentions_wait() {
+    for agent in ["claude", "codex", "antigravity"] {
+        let (_d, root, home) = recalled_project();
+        let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+        let (code, out) = hook(&root, &home, agent, "session-start", &stdin);
+        assert_eq!(code, 0);
+        assert!(out.contains("The user clicked Q1"), "{agent}: {out}");
+        assert_eq!(delivered(&root), 1);
+        let has_wait = out.contains("estado wait") && out.contains("run_in_background");
+        assert_eq!(has_wait, agent == "claude", "{agent}: {out}");
+    }
+}

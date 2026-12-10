@@ -72,6 +72,13 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         }
         return Ok(());
     }
+    if let Cmd::Wait = cmd {
+        let lines = estado::recall::wait(&Store::new(root), std::time::Duration::from_secs(1))?;
+        for l in lines {
+            say!("{l}");
+        }
+        return Ok(());
+    }
     let out = commands::run_write(&Store::new(root), cmd, &cwd)?;
     say!("{}", out.stdout);
     if let Some(w) = out.warning {

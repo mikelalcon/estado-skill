@@ -89,6 +89,12 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 - Keep messages short (under 80 characters). Never put secrets in the log.
 - Never edit `.estado/log` by hand; it is append-only and estado validates every line.
 
+## Questions the user recalls from the viewer
+In the main session (never in subagents), keep `estado wait` running in the background
+(Bash with `run_in_background`). When it ends, do what it printed, then start it again.
+What it prints is a question to put to the user again: ask it in plain words, labeled
+with its id (Q3), and when the user answers, `estado answer` as usual.
+
 ## Talking to the user
 
 The log-line format belongs to the log file. In chat, write normally:

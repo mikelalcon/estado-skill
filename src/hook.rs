@@ -108,6 +108,30 @@ pub fn session_start_json(agent: Agent, context: &str) -> String {
     v.to_string()
 }
 
+/// Context for a prompt hook: Claude and Codex take `additionalContext`,
+/// Antigravity's PreInvocation takes `injectSteps` (docs/research.md).
+pub fn prompt_json(agent: Agent, context: &str) -> String {
+    let v = match agent {
+        Agent::Claude | Agent::Codex => serde_json::json!({
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}
+        }),
+        Agent::Antigravity => serde_json::json!({
+            "injectSteps": [{"systemMessage": {"systemMessage": context}}]
+        }),
+    };
+    v.to_string()
+}
+
+const WAIT_HINT: &str = "Keep `estado wait` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. Main session only; never in subagents.";
+
+/// Recalled questions as instruction lines; an error is logged and delivers nothing.
+fn deliver(store: &Store, now: &jiff::ZonedDateTime) -> Vec<String> {
+    crate::recall::deliver_at(store, now).unwrap_or_else(|e| {
+        eprintln!("estado hook: cannot deliver recalled questions: {e}");
+        Vec::new()
+    })
+}
+
 pub fn stop_json(agent: Agent, reason: &str) -> String {
     let decision = match agent {
         Agent::Claude | Agent::Codex => "block",
@@ -210,9 +234,17 @@ pub fn run(
             if let Some(w) = warning {
                 ctx = format!("{w}\n{ctx}");
             }
+            if agent == Agent::Claude {
+                ctx.push_str(&format!("\n{WAIT_HINT}"));
+            }
+            for l in deliver(&store, now) {
+                ctx.push_str(&format!("\n{l}"));
+            }
             Some(session_start_json(agent, &ctx))
         }
         HookEvent::Prompt => {
+            // Deliver before the baseline, so our own write is not "progress".
+            let delivered = deliver(&store, now);
             let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
             let path = turn_file(&root, input.session_id.as_deref());
             if let Some(dir) = path.parent() {
@@ -220,7 +252,10 @@ pub fn run(
             }
             // A fresh baseline: also clears the "already nudged" marker.
             let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
-            (agent == Agent::Antigravity).then(|| "{}".to_string())
+            if delivered.is_empty() {
+                return (agent == Agent::Antigravity).then(|| "{}".to_string());
+            }
+            Some(prompt_json(agent, &delivered.join("\n")))
         }
         HookEvent::Stop => None,
     }

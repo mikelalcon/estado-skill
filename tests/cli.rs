@@ -479,3 +479,119 @@ fn check_rejects_delivery_without_pending_recall() {
     assert!(check(&b, &Event::Delivered { q }).is_err());
     assert!(check(&b, &Event::Recalled { q }).is_err());
 }
+
+// ---- estado wait ----
+
+struct Waiter(std::process::Child);
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_wait(root: &std::path::Path, home: &std::path::Path) -> Waiter {
+    let c = estado(root, home);
+    let prog = c.get_program().to_owned();
+    let mut sc = std::process::Command::new(prog);
+    sc.current_dir(root)
+        .env("HOME", home)
+        .env("TZ", "UTC")
+        .env("ESTADO_NOW", "2026-12-10T15:12:03Z")
+        .arg("wait")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    Waiter(sc.spawn().unwrap())
+}
+
+/// Wait up to `secs` for the child to exit; Some(stdout) if it did, None if still running.
+fn finished(w: &mut Waiter, secs: u64) -> Option<String> {
+    use std::io::Read;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if let Some(st) = w.0.try_wait().unwrap() {
+            assert!(st.success());
+            let mut s = String::new();
+            w.0.stdout.take().unwrap().read_to_string(&mut s).unwrap();
+            return Some(s);
+        }
+        if std::time::Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn wait_project() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = base.join("p");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    ok(&root, &home, &["init"]);
+    ok(&root, &home, &["add", "Region index"]);
+    ok(&root, &home, &["ask", "1", "zstd or lz4?"]);
+    (d, root, home)
+}
+
+#[test]
+fn wait_without_project_exits_2() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    estado(&base, &home).arg("wait").assert().code(2);
+}
+
+#[test]
+fn wait_prints_a_recalled_question_and_exits() {
+    let (_d, root, home) = wait_project();
+    let mut w = spawn_wait(&root, &home);
+    assert!(finished(&mut w, 1).is_none(), "wait must block");
+    assert_eq!(ok(&root, &home, &["recall", "Q1"]), "Q1 RECALLED");
+    let out = finished(&mut w, 5).expect("wait should exit after the recall");
+    assert_eq!(
+        out.trim_end(),
+        "The user clicked Q1 in the estado viewer. Ask it again now, in plain words, and wait for the answer: Q1: \"zstd or lz4?\" (task 1 \"Region index\")"
+    );
+    let delivered = log(&root)
+        .iter()
+        .filter(|l| l.contains("QUESTION_DELIVERED"))
+        .count();
+    assert_eq!(delivered, 1);
+}
+
+#[test]
+fn two_waiters_one_recall_exactly_one_delivery() {
+    let (_d, root, home) = wait_project();
+    let mut a = spawn_wait(&root, &home);
+    let mut b = spawn_wait(&root, &home);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    ok(&root, &home, &["recall", "Q1"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let (mut oa, mut ob) = (None, None);
+    while std::time::Instant::now() < deadline && oa.is_none() && ob.is_none() {
+        oa = finished(&mut a, 0);
+        ob = finished(&mut b, 0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Give a wrongly-running second waiter time to also exit.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    if oa.is_none() {
+        oa = finished(&mut a, 0);
+    }
+    if ob.is_none() {
+        ob = finished(&mut b, 0);
+    }
+    assert!(
+        oa.is_some() ^ ob.is_some(),
+        "exactly one waiter prints: {oa:?} {ob:?}"
+    );
+    let delivered = log(&root)
+        .iter()
+        .filter(|l| l.contains("QUESTION_DELIVERED"))
+        .count();
+    assert_eq!(delivered, 1);
+}
