@@ -37,8 +37,17 @@ pub fn ago(from: jiff::Timestamp, now: jiff::Timestamp) -> String {
     }
 }
 
+/// Control characters (decoded `\n`, `\t`, ...) would break the layout: spaces.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Cut to `width` terminal cells; a cut string ends with `…`.
+/// Control characters become spaces first.
 pub fn fit(s: &str, width: usize) -> String {
+    let s = &clean(s);
     if s.width() <= width {
         return s.to_string();
     }
@@ -76,6 +85,7 @@ mod tests {
         assert_eq!(fit("abc", 4), "abc");
         assert_eq!(fit("✅✅✅", 4), "✅…");
         assert_eq!(fit("abc", 0), "");
+        assert_eq!(fit("a\tb\nc\u{1b}d", 20), "a b c d");
     }
 
     #[test]

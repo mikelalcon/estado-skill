@@ -401,3 +401,27 @@ fn relative_project_flag_finds_the_root() {
     let out = ok(parent, &home, &["-C", "proj/s", "status"]);
     assert!(out.starts_with("estado · proj"), "{out}");
 }
+
+#[test]
+fn closed_stdout_does_not_panic() {
+    use std::process::Stdio;
+    let (_d, root, home) = project();
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("estado"));
+    let mut child = c
+        .current_dir(&root)
+        .env("HOME", &home)
+        .arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // close the read end before it writes
+    let o = child.wait_with_output().unwrap();
+    assert_ne!(
+        o.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"));
+}

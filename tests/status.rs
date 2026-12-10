@@ -242,3 +242,28 @@ fn done_parent_with_all_subtasks_cancelled_is_a_leaf() {
     let out = ok(&root, &home, &["status"]);
     assert!(out.lines().any(|l| l == "NOT_COMMITTED 1"), "{out}");
 }
+
+#[test]
+fn status_shortens_long_text_but_never_questions() {
+    let long = "x".repeat(300);
+    let log = format!(
+        "# estado log v1\n\
+{T} NEW_TASK 1 \"{long}\"\n\
+{T} TASK_STARTED 1\n\
+{T} OPEN_QUESTION Q1 1 \"{long}\"\n\
+{T} NEW_TASK 2 \"{long}\"\n"
+    );
+    let (_d, root, home) = setup(&log);
+    let out = ok(&root, &home, &["status"]);
+    for l in out.lines() {
+        if l.starts_with("OPEN_QUESTION") {
+            assert!(l.contains(&long), "question was shortened: {l}");
+        } else if l.starts_with("IN_PROGRESS") || l.starts_with("NEXT") {
+            assert!(l.chars().count() < 160, "{l}");
+            assert!(l.contains('…'), "{l}");
+        }
+    }
+    assert!(out.contains("IN_PROGRESS 1"), "{out}");
+    let full = ok(&root, &home, &["status", "--full"]);
+    assert!(full.contains(&format!("1 \"{long}\"")), "{full}");
+}

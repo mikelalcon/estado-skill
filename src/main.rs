@@ -8,6 +8,21 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// Normal output to stdout; a closed pipe (`estado status | head -1`) is not an error.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+macro_rules! sayn {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
@@ -51,14 +66,14 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             .map_err(|e| CmdError::Usage(format!("cannot read {}: {e}", file.display())))?;
         let note = note.as_deref().unwrap_or(import::DEFAULT_NOTE);
         let out = import::import(&Store::new(root), &text, note, &clock::now())?;
-        println!("{}", out.stdout);
+        say!("{}", out.stdout);
         if let Some(w) = out.warning {
             eprintln!("warning: {w}");
         }
         return Ok(());
     }
     let out = commands::run_write(&Store::new(root), cmd, &cwd)?;
-    println!("{}", out.stdout);
+    say!("{}", out.stdout);
     if let Some(w) = out.warning {
         eprintln!("warning: {w}");
     }
@@ -73,7 +88,7 @@ fn print_status(root: &Path, full: bool, home: Option<PathBuf>) -> Result<(), Cm
         git_repo: git::is_repo(root),
     };
     let board = Store::new(root.to_path_buf()).board()?;
-    print!("{}", status::render(&board, &project::name(root), &opts));
+    sayn!("{}", status::render(&board, &project::name(root), &opts));
     Ok(())
 }
 
@@ -122,7 +137,7 @@ fn init(target: &Path) -> Result<(), CmdError> {
             project::DIR
         ))
     })?;
-    println!("estado: initialized {}", root.display());
+    say!("estado: initialized {}", root.display());
     let reg = match &home {
         Some(h) => registry::add(h, &root)
             .map(|_| ())
@@ -196,17 +211,17 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
         } else {
             install::uninstall_ops(t, &home)
         };
-        println!("{}:", t.name());
+        say!("{}:", t.name());
         let report = install::apply(&ops, &home, &stamp, a.dry_run)?;
         for m in &report.messages {
-            println!("{m}");
+            say!("{m}");
         }
         for e in &report.errors {
             eprintln!("estado: {e}");
         }
         if !report.failed && !a.dry_run {
             for n in install::notes(t, installing, &home) {
-                println!("{n}");
+                say!("{n}");
             }
         }
         failed |= report.failed;

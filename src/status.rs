@@ -21,6 +21,18 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string serializes")
 }
 
+/// Titles/messages are cut to this many characters unless `--full`.
+const TEXT_MAX: usize = 120;
+
+/// Quote free text, shortened to `TEXT_MAX` unless `full`. Not for questions.
+fn qs(s: &str, full: bool) -> String {
+    if full {
+        quote(s)
+    } else {
+        quote(&clip(s.to_string(), TEXT_MAX))
+    }
+}
+
 fn clip(s: String, max: usize) -> String {
     if s.chars().count() <= max {
         return s;
@@ -80,37 +92,37 @@ fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
         .collect()
 }
 
-fn stalled_line(plan: &Plan, t: &Task) -> String {
-    let mut s = format!("STALLED {} {}", t.id, quote(&t.title));
+fn stalled_line(plan: &Plan, t: &Task, full: bool) -> String {
+    let mut s = format!("STALLED {} {}", t.id, qs(&t.title, full));
     match &t.stall {
         Some(Stall::Question(q)) => {
             let state = plan.questions.get(q).map(|x| &x.state);
             match state {
                 Some(QState::Answered(a)) => {
-                    s.push_str(&format!(" ready to resume ({q} ANSWERED {})", quote(a)))
+                    s.push_str(&format!(" ready to resume ({q} ANSWERED {})", qs(a, full)))
                 }
                 Some(QState::Retired(a)) => {
-                    s.push_str(&format!(" ready to resume ({q} RETIRED {})", quote(a)))
+                    s.push_str(&format!(" ready to resume ({q} RETIRED {})", qs(a, full)))
                 }
                 _ => s.push_str(&format!(" waiting on {q}")),
             }
         }
-        Some(Stall::Text(r)) => s.push_str(&format!(" {}", quote(r))),
+        Some(Stall::Text(r)) => s.push_str(&format!(" {}", qs(r, full))),
         None => {}
     }
     s
 }
 
-fn in_progress_line(plan: &Plan, t: &Task) -> String {
-    let mut s = format!("IN_PROGRESS {} {}", t.id, quote(&t.title));
+fn in_progress_line(plan: &Plan, t: &Task, full: bool) -> String {
+    let mut s = format!("IN_PROGRESS {} {}", t.id, qs(&t.title, full));
     if let Some(p) = plan.pct(t.id) {
         s.push_str(&format!(" {p}%"));
     }
     if let Some(m) = &t.msg {
-        s.push_str(&format!(" {}", quote(m)));
+        s.push_str(&format!(" {}", qs(m, full)));
     }
     if let Some(sl) = &t.slow {
-        s.push_str(&format!(" slow: {}", quote(sl)));
+        s.push_str(&format!(" slow: {}", qs(sl, full)));
     }
     s
 }
@@ -162,12 +174,12 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     let stalled: Vec<String> = tasks
         .iter()
         .filter(|t| t.status == Status::Stalled)
-        .map(|t| stalled_line(plan, t))
+        .map(|t| stalled_line(plan, t, opts.full))
         .collect();
     let working: Vec<String> = tasks
         .iter()
         .filter(|t| t.status == Status::InProgress)
-        .map(|t| in_progress_line(plan, t))
+        .map(|t| in_progress_line(plan, t, opts.full))
         .collect();
 
     let mut tail = Vec::new();
@@ -175,7 +187,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .iter()
         .filter(|t| t.status == Status::Defined && plan.is_leaf(t))
         .take(3)
-        .map(|t| format!("{} {}", t.id, quote(&t.title)))
+        .map(|t| format!("{} {}", t.id, qs(&t.title, opts.full)))
         .collect();
     if !next.is_empty() {
         tail.push(format!("NEXT {}", next.join(" · ")));
