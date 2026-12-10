@@ -1,27 +1,161 @@
 # estado
 
-estado records what an AI coding agent is doing: plans, tasks, questions and decisions.
-It writes an append-only log (`.estado/log`) in your project, and shows it in a terminal viewer.
+**A progress log that your AI coding agents keep for you, and a terminal viewer to read it.**
+
+On a long project with Claude Code, Codex or Antigravity you keep asking the agent "where
+are we?". That costs tokens, the history of how the work moved is lost, and the questions
+the agent asks you get buried under long subagent reports.
+
+estado fixes that. The agent records every plan, task, progress step, question and
+decision in a small log file in your project, as it works. You open the viewer whenever you
+want to know where things stand, and nothing has to be asked or retyped. After a restart,
+the agent reads the same log and picks up where it left off.
+
+## What it looks like
+
+The project screen: open questions are pinned on top, and the tasks are below.
+
+```
+estado · voxel                                    ▓▓▓▓░░░ 3/7
+❓ OPEN QUESTIONS
+  Q5  Keep old saves?                      task 9     3m ago
+TASKS
+  ✅ 8   Terrain caves                    💾 🌐 🔀#41   2d ago
+  🔄 9   World saving                     40%
+     ✅ 9.1 Chunk file format             💾            5h ago
+     ⏳ 9.2 Region index      ready to resume (Q3 ✓)
+     ⬜ 9.3 Autosave timer
+  ⬜ 10  Server split
+DECISIONS  D2 zstd: 2x faster load (Q3)
+▶ resume: claude --resume 8d3c41…
+```
+
+Press Enter on a task, or click it, to open its card:
+
+```
+┌ 9.2 Region index ──────────────────────── ⏳ STALLED ┐
+│ ▓▓▓▓▓▓▓▓░░░░░░░░░░░░ 40%                              │
+│ Waiting on Q3 since 11:01 (1h 2m)                     │
+│ Time   ██████████▒▒▒▒▒▒   45m working · 1h 2m waiting │
+│ Progress                                              │
+│  11:00  40%  chunk format read back OK                │
+│              🐢 slow: big test world takes 3 minutes  │
+│ ❓ Q3 OPEN  Index regions by name or by coordinates?   │
+│ History                                               │
+│  11:01  stalled, waiting on Q3                        │
+│  10:05  started                                       │
+└───────────────────────────────────────────────────────┘
+```
+
+Click an open question and the agent asks it again in its chat, ready for your answer.
+`estado all` shows every project you track, with the ones waiting on you first.
+
+## How it works
+
+- **The log.** Each project gets `.estado/log`, one event per line with a timestamp and
+  ids (`9`, `9.1`, `Q3`, `D2`). The log is append-only, and every line is checked when it
+  is written. It is git-ignored by default.
+- **The agent keeps it.** A skill teaches the agent the `estado` commands. An always-on
+  instruction and session hooks make it use them: the agent starts a log by itself when the
+  work has 3 or more steps, a plan or subagents. The session-start hook gives it a short
+  summary of where things stand, and if a turn changed files but logged nothing, the agent
+  gets one reminder.
+- **You read it.** `estado` opens the viewer, which updates live while the agent works.
+  `estado status` prints the same summary as text.
+- **Commits too.** Each task can record its local commit (💾), whether it's on GitHub (🌐),
+  and its pull request (🔀). That way you can see what still needs to be pushed.
+
+| Agent | Skill + always-on rule | Hooks | Clicked questions arrive |
+| --- | --- | --- | --- |
+| Claude Code | yes | yes | within about a second, even while the agent is idle |
+| Codex | yes | after you trust them (`/hooks`) | with your next message |
+| Antigravity | yes | yes (the App/IDE needs one allowlist click) | with your next message |
 
 ## Install
 
+You need git and Rust 1.89 or newer (install Rust with [rustup](https://rustup.rs)).
+estado runs on macOS and Linux.
+
 ```
+git clone git@github.com:mikelalcon/estado-skill.git
+cd estado-skill
 cargo install --path .
-estado install --dry-run    # show what would change
-estado install              # do it
+estado install --dry-run    # shows every change it would make, as a diff
+estado install              # makes them
 ```
 
-`estado install` sets up the Claude Code, Codex and Antigravity (Gemini) integrations:
-the skill files, hooks and an always-on instruction. It edits files under `~/.claude`,
-`~/.codex`, `~/.agents` and `~/.gemini`, and first backs up what it touches to
-`~/.estado/backups/<stamp>`. Pick one tool with `--claude`, `--codex` or `--antigravity`.
+`estado install` sets up all three agents. To set up only one, add `--claude`, `--codex`
+or `--antigravity`. It edits files under `~/.claude`, `~/.codex`, `~/.agents` and
+`~/.gemini`, and backs up everything it touches to `~/.estado/backups/<time>` first.
 
-Needs Rust 1.89 or newer.
+Then do the two manual steps:
 
-## Use
+- **Codex:** hooks only run once you trust them. Open `/hooks` in Codex and trust the estado
+  hooks. Do it again after they change.
+- **Antigravity:** the installer allows `estado` for the CLI. For the App and IDE, allow the
+  command `estado` once in Settings > General > Global Permissions (or Settings > Projects).
 
-Run `estado init` in a project folder. After that the agent logs its own work through the
-skill. You can also run the commands yourself. `add`, `ask` and `decide` print the new id.
+To update, pull and run `cargo install --path .` and `estado install` again.
+
+## Quick start
+
+1. **Just work.** Give your agent a task with a few steps. It runs `estado init` and logs
+   its plan by itself. You can also run `estado init` yourself in the project folder.
+2. **Watch.** In a second terminal, run `estado` in the project folder.
+3. **Answer questions.** The agent's questions show as `Q1`, `Q2`… in the chat and on the
+   viewer. Say "let's talk about Q3", or click it in the viewer.
+4. **Come back later.** After a restart, ask "where are we?". The agent answers from the
+   log, and the viewer shows the command to resume the last session.
+
+Already in the middle of a long session? Ask the agent to "start using estado". It rebuilds
+what it can from the conversation, the plan files and `git log`, then carries on. The
+viewer marks those lines as reconstructed.
+
+## Viewer
+
+`estado` opens the viewer for the current project. `estado all` opens the list of all
+registered projects.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task: open its card (`j`/`k` scroll, `Esc` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `Enter` | on the plans and projects screens: open the selected plan or project |
+| `Esc` | go back |
+| `t` | timeline |
+| `p` | past plans |
+| `a` | all projects |
+| `f` | forget a missing project (on the all-projects screen) |
+| `q`, Ctrl-C | quit |
+
+Icons: ⬜ defined · 🔄 in progress · ⏳ stalled · ✅ done · ❌ failed · 🚫 cancelled ·
+❓ open question · 💬 question sent back to the agent · 💾 committed · 🌐 on GitHub ·
+🔀 pull request · ❗ done but not committed · 🐢 slow · 📌 decision · ▶ resume.
+Finished tasks show how long ago they finished (`2d ago`).
+
+Icons appear only in the viewer. The log, `estado status` and everything the agent reads
+use plain state names (`IN_PROGRESS`, `STALLED`, …).
+
+While the viewer runs it captures the mouse, so to select terminal text you have to hold
+Option (macOS) or Shift (most Linux terminals). It gives the terminal back when it quits,
+panics or gets SIGTERM/SIGHUP. If it's killed with SIGKILL and the terminal prints escape
+codes when you move the mouse, run `reset`.
+
+### Asking a question again
+
+Clicking an open question records a recall in the log, and the agent asks it again in its
+chat. Answers go through `estado answer` as usual.
+
+- **Claude Code:** the session-start hook tells the agent to keep `estado wait` running in
+  the background. The question arrives within about a second, even while the agent is idle.
+  There is one waiter per session, and `/clear` starts a fresh one. If the session is gone,
+  the question is delivered on the next prompt or session start.
+- **Codex and Antigravity:** there is no background waiter yet. The question arrives with
+  your next message, and the viewer says it is queued, not sent.
+
+## Commands
+
+The agent runs these itself. You can too. `add`, `ask` and `decide` print the new id.
 
 ```
 estado init                               start the log in the current folder
@@ -49,45 +183,11 @@ estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
 estado recall Q3                          what a viewer click does: ask Q3 again in the agent's chat
 estado wait                               background only: delivers recalled questions (Claude Code)
+estado all                                viewer on all projects
 ```
 
-`-C PATH` (before the command) targets a project from another folder.
-
-## Viewer
-
-`estado` with no command opens the viewer for the current project. `estado all` opens it on
-the list of all registered projects.
-
-| Key | Action |
-| --- | --- |
-| `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open its card (times, progress, questions, decisions, delivery, history; `j`/`k` scroll, `Esc` goes back to where you were). A click counts when the button is released on the line it went down on, so a drag does not send anything |
-| `Enter` | on the plans and projects screens: open the selected plan or project (no click there) |
-| `Esc` | go back |
-| `t` | timeline |
-| `p` | past plans |
-| `a` | all projects |
-| `f` | forget a missing project (on the all-projects screen) |
-| `q`, Ctrl-C | quit |
-
-While the viewer runs it captures the mouse, so selecting terminal text needs Option held
-(macOS) or Shift held (most Linux terminals). It restores the terminal on quit, on a
-panic, and on SIGTERM or SIGHUP. If it is killed with SIGKILL the terminal can stay in
-mouse mode (escape codes appear when you move the mouse): run `reset`.
-
-### Asking a question again
-
-Clicking an open question records a recall in the log; the agent then asks it again in its
-chat, and answers go through `estado answer` as usual.
-
-- **Claude Code:** the session-start hook tells the agent to keep `estado wait` running in the
-  background, so the question arrives within about a second, even while the agent is idle.
-  One waiter per session; `/clear` starts a fresh one. If the session is gone, the next
-  prompt or session start delivers it.
-- **Codex and Antigravity:** there is no background waiter yet. The question arrives with
-  your next message (the prompt hook), and the viewer says it is queued, not sent.
-
-Status icons: ⬜ defined, 🔄 in progress, ⏳ stalled, ✅ done, ❌ failed, 🚫 cancelled.
+To work on a project from another folder, put `-C PATH` before the command. The full log
+format is in [skill/estado/references/format.md](skill/estado/references/format.md).
 
 ## Uninstall
 
@@ -96,19 +196,18 @@ estado uninstall --dry-run
 estado uninstall
 ```
 
-It removes only what `estado install` added, and takes the same `--claude`, `--codex` and
-`--antigravity` flags. Your project logs are not touched.
+This removes only what `estado install` added, and takes the same `--claude`, `--codex` and
+`--antigravity` flags. Your project logs are not touched. The hooks call the binary by its
+absolute path, so run `estado uninstall` before you remove the binary, and run
+`estado install` again if the binary moves.
 
-The hooks call the binary by its absolute path: run `estado uninstall` before removing the binary,
-and re-run `estado install` if the binary moves.
+## Development
 
-## Manual steps
+```
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
 
-- Codex: hooks run only after you trust them. Open `/hooks` in Codex and trust the estado
-  hooks (again after they change).
-- Antigravity: the installer allows `estado` for the CLI. For the App and IDE, allow the
-  command `estado` once in Settings > General > Global Permissions (or Settings > Projects).
-
-## Log format
-
-See [skill/estado/references/format.md](skill/estado/references/format.md).
+CI runs these on Linux for every push; there is a manual macOS run too. The design is in
+`docs/superpowers/specs/`, the build plans and the decisions made along the way are in
+`docs/superpowers/plans/`, and the skill's tests are in `skill/estado/evals/`. estado tracks
+its own build: run `estado` in this repo to see it.
