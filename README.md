@@ -77,7 +77,7 @@ You need git and Rust 1.89 or newer (install Rust with [rustup](https://rustup.r
 estado runs on macOS and Linux.
 
 ```
-git clone git@github.com:mikelalcon/estado-skill.git
+git clone https://github.com/mikelalcon/estado-skill.git
 cd estado-skill
 cargo install --path .
 estado install --dry-run    # shows every change it would make, as a diff
@@ -207,7 +207,10 @@ absolute path, so run `estado uninstall` before you remove the binary, and run
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-CI runs these on Linux for every push; there is a manual macOS run too. The design is in
-`docs/superpowers/specs/`, the build plans and the decisions made along the way are in
-`docs/superpowers/plans/`, and the skill's tests are in `skill/estado/evals/`. estado tracks
-its own build: run `estado` in this repo to see it.
+CI runs these on Linux for every push; there is a manual macOS run too. Notes on how each
+agent loads skills, rules and hooks are in `docs/research.md`, and the skill's tests are in
+`skill/estado/evals/`.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
