@@ -63,7 +63,7 @@ fn codex_install() {
     assert!(codex_cmds(&v, "Stop")[0].ends_with(" hook codex stop"));
     assert_eq!(
         read(h, ".codex/rules/estado.rules"),
-        "prefix_rule(pattern=[\"estado\"], decision=\"allow\")\n"
+        "# managed by estado install\nprefix_rule(pattern=[\"estado\"], decision=\"allow\")\n"
     );
     assert!(out.contains("/hooks"));
 }
@@ -79,6 +79,7 @@ fn antigravity_install() {
     );
     let rule = read(h, ".gemini/config/rules/estado.md");
     assert!(rule.starts_with("---\ntrigger: always_on\n---\n"));
+    assert!(rule.starts_with("---\ntrigger: always_on\n---\n<!-- managed by estado install -->\n"));
     assert!(rule.contains(assets::ALWAYS_ON.trim()));
     let v = json_of(h, ".gemini/config/hooks.json");
     for (ev, arg) in [
@@ -97,7 +98,7 @@ fn antigravity_install() {
             .unwrap()
             .contains(&json!("command(estado)"))
     );
-    assert!(out.contains("Settings") && out.contains("estado"));
+    assert!(out.contains("Global Permissions") && out.contains("estado"));
 }
 
 #[test]
@@ -166,19 +167,165 @@ fn others_idempotent_and_uninstall_clean() {
 }
 
 #[test]
-fn uninstall_removes_files_install_created() {
+fn uninstall_keeps_shared_files_and_removes_owned_ones() {
     let home = fake_home();
     let h = home.path();
     run(h, &["install", "--codex", "--antigravity"]).code(0);
     run(h, &["uninstall", "--codex", "--antigravity"]).code(0);
-    for gone in [
+    for kept in [
         ".codex/AGENTS.md",
         ".codex/hooks.json",
         ".gemini/config/hooks.json",
         ".gemini/antigravity-cli/settings.json",
     ] {
+        assert!(h.join(kept).is_file(), "{kept}");
+    }
+    for gone in [
+        ".codex/rules/estado.rules",
+        ".gemini/config/rules/estado.md",
+    ] {
         assert!(!h.join(gone).exists(), "{gone}");
     }
+}
+
+#[test]
+fn uninstall_without_install_leaves_files_byte_identical() {
+    let home = fake_home();
+    let h = home.path();
+    fs::create_dir_all(h.join(".claude")).unwrap();
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    let files = [
+        (".claude/settings.json", "{}"),
+        (".claude/CLAUDE.md", ""),
+        (".codex/AGENTS.md", "\n"),
+        (".codex/hooks.json", "{}"),
+        (".gemini/config/hooks.json", "{}"),
+        (".gemini/antigravity-cli/settings.json", "{}"),
+    ];
+    for (f, c) in files {
+        fs::write(h.join(f), c).unwrap();
+    }
+    let out = stdout(run(h, &["uninstall", "--claude", "--codex", "--antigravity"]).code(0));
+    for (f, c) in files {
+        assert_eq!(read(h, f), c, "{f}");
+    }
+    assert!(!out.contains("removed"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_agents_md_stays_a_link_and_target_loses_block() {
+    let home = fake_home();
+    let h = home.path();
+    let target = h.join("dotfiles-agents.md");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, h.join(".codex/AGENTS.md")).unwrap();
+    run(h, &["install", "--codex"]).code(0);
+    assert!(
+        fs::read_to_string(&target)
+            .unwrap()
+            .contains("estado:begin")
+    );
+    run(h, &["uninstall", "--codex"]).code(0);
+    assert!(
+        fs::symlink_metadata(h.join(".codex/AGENTS.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!fs::read_to_string(&target).unwrap().contains("estado"));
+}
+
+#[test]
+fn foreign_owned_files_are_left_alone() {
+    let home = fake_home();
+    let h = home.path();
+    fs::create_dir_all(h.join(".codex/rules")).unwrap();
+    fs::create_dir_all(h.join(".gemini/config/rules")).unwrap();
+    let mine = "# my own rules\n";
+    fs::write(h.join(".codex/rules/estado.rules"), mine).unwrap();
+    fs::write(h.join(".gemini/config/rules/estado.md"), mine).unwrap();
+    run(h, &["install", "--codex"]).code(3);
+    run(h, &["install", "--antigravity"]).code(3);
+    assert_eq!(read(h, ".codex/rules/estado.rules"), mine);
+    assert_eq!(read(h, ".gemini/config/rules/estado.md"), mine);
+    assert!(!h.join(".codex/hooks.json").exists());
+    assert!(!h.join(".gemini/config/hooks.json").exists());
+    run(h, &["uninstall", "--codex", "--antigravity"]).code(0);
+    assert_eq!(read(h, ".codex/rules/estado.rules"), mine);
+    assert_eq!(read(h, ".gemini/config/rules/estado.md"), mine);
+}
+
+#[test]
+fn foreign_antigravity_wrapper_blocks_install() {
+    let home = fake_home();
+    let h = home.path();
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    let mine = r#"{"estado":{"enabled":false,"Stop":[{"type":"command","command":"say mine"}]}}"#;
+    fs::write(h.join(".gemini/config/hooks.json"), mine).unwrap();
+    run(h, &["install", "--antigravity"]).code(3);
+    assert_eq!(read(h, ".gemini/config/hooks.json"), mine);
+    assert!(!h.join(".gemini/config/skills/estado").exists());
+}
+
+#[test]
+fn antigravity_enabled_kept_and_non_command_items_survive_uninstall() {
+    let home = fake_home();
+    let h = home.path();
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    fs::write(
+        h.join(".gemini/config/hooks.json"),
+        r#"{"estado":{"enabled":false}}"#,
+    )
+    .unwrap();
+    run(h, &["install", "--antigravity"]).code(0);
+    let v = json_of(h, ".gemini/config/hooks.json");
+    assert_eq!(v["estado"]["enabled"], false);
+    assert!(v["estado"]["Stop"][0]["command"].is_string());
+    // A user's non-command item added to the same wrapper must survive uninstall.
+    let mut v = v;
+    v["estado"]["Stop"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "http", "url": "http://x"}));
+    fs::write(h.join(".gemini/config/hooks.json"), v.to_string()).unwrap();
+    run(h, &["uninstall", "--antigravity"]).code(0);
+    let v = json_of(h, ".gemini/config/hooks.json");
+    assert_eq!(
+        v["estado"]["Stop"],
+        json!([{"type": "http", "url": "http://x"}])
+    );
+    assert!(v["estado"].get("SessionStart").is_none());
+    assert_eq!(v["estado"]["enabled"], false);
+}
+
+#[test]
+fn gemini_cli_only_home_is_not_touched() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    fs::create_dir_all(h.join(".gemini")).unwrap();
+    fs::write(h.join(".gemini/settings.json"), "{}").unwrap();
+    run(h, &["install"]).code(2);
+    assert_eq!(fs::read_dir(h.join(".gemini")).unwrap().count(), 1);
+}
+
+#[test]
+fn antigravity_cli_settings_only_when_cli_folder_exists() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    run(h, &["install"]).code(0);
+    assert!(h.join(".gemini/config/hooks.json").exists());
+    assert!(!h.join(".gemini/antigravity-cli").exists());
+}
+
+#[test]
+fn codex_notes_agents_override() {
+    let home = fake_home();
+    let h = home.path();
+    fs::write(h.join(".codex/AGENTS.override.md"), "x").unwrap();
+    let out = stdout(run(h, &["install", "--codex"]).code(0));
+    assert!(out.contains("AGENTS.override.md"));
 }
 
 #[test]
@@ -200,7 +347,16 @@ fn write_keeps_exact_mode_despite_umask() {
     let p = h.join(".codex/AGENTS.md");
     fs::write(&p, "# mine\n").unwrap();
     fs::set_permissions(&p, fs::Permissions::from_mode(0o664)).unwrap();
-    run(h, &["install", "--codex"]).code(0);
+    // Force umask 022 in the child so the test is meaningful whatever the parent's is.
+    let bin = assert_cmd::cargo::cargo_bin("estado");
+    let ok = std::process::Command::new("sh")
+        .args(["-c", "umask 022; exec \"$0\" install --codex"])
+        .arg(bin)
+        .current_dir(h)
+        .env("HOME", h)
+        .status()
+        .unwrap();
+    assert!(ok.success());
     assert_eq!(
         fs::metadata(&p).unwrap().permissions().mode() & 0o777,
         0o664

@@ -209,7 +209,7 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
             eprintln!("estado: {e}");
         }
         if !report.failed && !a.dry_run {
-            for n in install::notes(t, installing) {
+            for n in install::notes(t, installing, &home) {
                 println!("{n}");
             }
         }

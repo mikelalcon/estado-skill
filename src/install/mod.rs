@@ -30,15 +30,18 @@ impl Target {
 
 /// Agents whose config folder exists under `home`.
 pub fn detect(home: &Path) -> Vec<Target> {
-    [
-        (Target::Claude, ".claude"),
-        (Target::Codex, ".codex"),
-        (Target::Antigravity, ".gemini"),
-    ]
-    .into_iter()
-    .filter(|(_, d)| home.join(d).is_dir())
-    .map(|(t, _)| t)
-    .collect()
+    [(Target::Claude, ".claude"), (Target::Codex, ".codex")]
+        .into_iter()
+        .filter(|(_, d)| home.join(d).is_dir())
+        .map(|(t, _)| t)
+        .chain(
+            // Plain Gemini CLI also uses ~/.gemini: only Antigravity's own folders count.
+            ["antigravity", "antigravity-cli", "config"]
+                .iter()
+                .any(|d| home.join(".gemini").join(d).is_dir())
+                .then_some(Target::Antigravity),
+        )
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -55,12 +58,37 @@ pub enum JsonEdit {
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    WriteFile { path: PathBuf, content: String },
-    UpsertBlock { path: PathBuf, block: String },
-    RemoveBlock { path: PathBuf },
-    EditJson { path: PathBuf, edit: JsonEdit },
-    RemovePath { path: PathBuf },
+    WriteFile {
+        path: PathBuf,
+        content: String,
+    },
+    UpsertBlock {
+        path: PathBuf,
+        block: String,
+    },
+    RemoveBlock {
+        path: PathBuf,
+    },
+    EditJson {
+        path: PathBuf,
+        edit: JsonEdit,
+    },
+    RemovePath {
+        path: PathBuf,
+    },
+    /// A file estado owns: written only if absent or carrying the `MANAGED` header.
+    WriteOwned {
+        path: PathBuf,
+        content: String,
+    },
+    /// Removes an owned file, only if it carries the header.
+    RemoveOwned {
+        path: PathBuf,
+    },
 }
+
+/// Header text that marks a file as estado's own.
+pub const MANAGED: &str = "managed by estado install";
 
 impl JsonEdit {
     fn is_uninstall(&self) -> bool {
@@ -88,10 +116,10 @@ impl JsonEdit {
 }
 
 /// Follow-up steps the user has to do by hand, printed after a run.
-pub fn notes(t: Target, installing: bool) -> Vec<String> {
+pub fn notes(t: Target, installing: bool, home: &Path) -> Vec<String> {
     match t {
         Target::Claude => Vec::new(),
-        Target::Codex if installing => codex::notes(),
+        Target::Codex if installing => codex::notes(home),
         Target::Codex => Vec::new(),
         Target::Antigravity => antigravity::notes(installing),
     }
@@ -177,9 +205,6 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
                 return Ok(Err(unbalanced(path)));
             }
             let new = ops::remove_block(&old);
-            if new.trim().is_empty() {
-                return Ok(Ok(Plan::Remove { path: path.clone() }));
-            }
             Plan::Write {
                 path: path.clone(),
                 old: Some(old),
@@ -210,9 +235,6 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
             if let Err(why) = edit.apply(&mut v) {
                 return Ok(Err(format!("{}: {why}; left untouched", path.display())));
             }
-            if uninstalling && old.is_some() && v.as_object().is_some_and(|o| o.is_empty()) {
-                return Ok(Ok(Plan::Remove { path: path.clone() }));
-            }
             let new = match &old {
                 Some(text) if serde_json::from_str::<Value>(text).ok().as_ref() == Some(&v) => {
                     text.clone()
@@ -230,6 +252,26 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
             }
         }
         Op::RemovePath { path } => Plan::Remove { path: path.clone() },
+        Op::WriteOwned { path, content } => {
+            let old = read_opt(path)?;
+            if old.as_deref().is_some_and(|t| !t.contains(MANAGED)) {
+                return Ok(Err(format!(
+                    "{} exists and isn't managed by estado; left untouched",
+                    path.display()
+                )));
+            }
+            Plan::Write {
+                path: path.clone(),
+                old,
+                new: content.clone(),
+            }
+        }
+        Op::RemoveOwned { path } => {
+            let ours = read_opt(path)?.is_some_and(|t| t.contains(MANAGED));
+            Plan::Remove {
+                path: if ours { path.clone() } else { PathBuf::new() },
+            }
+        }
     }))
 }
 

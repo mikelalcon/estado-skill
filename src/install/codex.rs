@@ -6,7 +6,8 @@ use crate::assets;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const RULE: &str = "prefix_rule(pattern=[\"estado\"], decision=\"allow\")\n";
+const RULE: &str =
+    "# managed by estado install\nprefix_rule(pattern=[\"estado\"], decision=\"allow\")\n";
 const EVENTS: [(&str, &str, bool); 3] = [
     ("SessionStart", "session-start", true),
     ("UserPromptSubmit", "prompt", false),
@@ -39,7 +40,7 @@ pub fn install_ops(home: &Path, exe: &Path) -> Vec<Op> {
             exe: exe.to_path_buf(),
         },
     });
-    ops.push(Op::WriteFile {
+    ops.push(Op::WriteOwned {
         path: dir(home).join("rules").join("estado.rules"),
         content: RULE.to_string(),
     });
@@ -58,14 +59,19 @@ pub fn uninstall_ops(home: &Path) -> Vec<Op> {
             path: dir(home).join("hooks.json"),
             edit: JsonEdit::CodexUninstall,
         },
-        Op::RemovePath {
+        Op::RemoveOwned {
             path: dir(home).join("rules").join("estado.rules"),
         },
     ]
 }
 
-pub fn notes() -> Vec<String> {
-    vec!["codex: open /hooks once in the Codex CLI and trust the estado hooks (needed again after any edit to them)".into()]
+pub fn notes(home: &Path) -> Vec<String> {
+    let mut n = Vec::new();
+    if dir(home).join("AGENTS.override.md").exists() {
+        n.push("codex: Codex reads AGENTS.override.md instead of AGENTS.md; add the estado block there yourself".to_string());
+    }
+    n.push("codex: open /hooks once in the Codex CLI and trust the estado hooks (needed again after any edit to them)".into());
+    n
 }
 
 pub(super) fn install(v: &mut Value, exe: &Path) -> Result<(), String> {

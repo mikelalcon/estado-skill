@@ -3,7 +3,7 @@
 
 use super::claude::{array, bad, child, obj, quote_exe, remove_from};
 use super::ops::is_estado_hook;
-use super::{JsonEdit, Op};
+use super::{JsonEdit, MANAGED, Op};
 use crate::assets;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -35,10 +35,10 @@ pub fn install_ops(home: &Path, exe: &Path) -> Vec<Op> {
             content: content.to_string(),
         })
         .collect();
-    ops.push(Op::WriteFile {
+    ops.push(Op::WriteOwned {
         path: config(home).join("rules").join("estado.md"),
         content: format!(
-            "---\ntrigger: always_on\n---\n{}\n",
+            "---\ntrigger: always_on\n---\n<!-- {MANAGED} -->\n{}\n",
             assets::ALWAYS_ON.trim_end()
         ),
     });
@@ -48,10 +48,13 @@ pub fn install_ops(home: &Path, exe: &Path) -> Vec<Op> {
             exe: exe.to_path_buf(),
         },
     });
-    ops.push(Op::EditJson {
-        path: settings(home),
-        edit: JsonEdit::AntigravityCliAllow,
-    });
+    // The CLI settings file is only written when the CLI's own folder exists.
+    if settings(home).parent().is_some_and(Path::is_dir) {
+        ops.push(Op::EditJson {
+            path: settings(home),
+            edit: JsonEdit::AntigravityCliAllow,
+        });
+    }
     ops
 }
 
@@ -60,7 +63,7 @@ pub fn uninstall_ops(home: &Path) -> Vec<Op> {
         Op::RemovePath {
             path: config(home).join("skills").join("estado"),
         },
-        Op::RemovePath {
+        Op::RemoveOwned {
             path: config(home).join("rules").join("estado.md"),
         },
         Op::EditJson {
@@ -82,10 +85,44 @@ pub fn notes(installing: bool) -> Vec<String> {
     }
 }
 
+/// Every hook item in a wrapper, in either documented shape (flat, or inside a matcher group).
+fn hook_items(wrapper: &serde_json::Map<String, Value>) -> Result<Vec<&Value>, String> {
+    let mut out = Vec::new();
+    for (key, list) in wrapper {
+        if key == "enabled" {
+            continue;
+        }
+        for e in list.as_array().ok_or_else(|| bad(key))? {
+            match e.get("hooks").and_then(Value::as_array) {
+                Some(inner) => out.extend(inner),
+                None => out.push(e),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_ours(h: &Value) -> bool {
+    h.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_estado_hook)
+}
+
 pub(super) fn hooks_install(v: &mut Value, exe: &Path) -> Result<(), String> {
     let root = obj(v, "hooks.json")?;
-    let exe = quote_exe(exe);
     let mut ours = serde_json::Map::new();
+    if let Some(old) = root.get(HOOK_NAME) {
+        let old = old.as_object().ok_or_else(|| bad(HOOK_NAME))?;
+        if !hook_items(old)?.into_iter().all(is_ours) {
+            return Err(format!(
+                "the '{HOOK_NAME}' hook entry holds hooks that are not estado's"
+            ));
+        }
+        if let Some(en) = old.get("enabled") {
+            ours.insert("enabled".into(), en.clone());
+        }
+    }
+    let exe = quote_exe(exe);
     for (event, arg) in EVENTS {
         ours.insert(
             event.into(),
@@ -97,41 +134,32 @@ pub(super) fn hooks_install(v: &mut Value, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Every command string in a hook-name entry, in either documented entry shape.
-fn commands(entry: &Value) -> Result<Vec<&str>, String> {
-    let events = entry.as_object().ok_or_else(|| bad(HOOK_NAME))?;
-    let mut out = Vec::new();
-    for list in events.values().filter_map(Value::as_array) {
-        for e in list {
-            if let Some(c) = e.get("command").and_then(Value::as_str) {
-                out.push(c);
-            }
-            for h in e
-                .get("hooks")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(c) = h.get("command").and_then(Value::as_str) {
-                    out.push(c);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 pub(super) fn hooks_uninstall(v: &mut Value) -> Result<(), String> {
     let root = obj(v, "hooks.json")?;
-    let Some(entry) = root.get(HOOK_NAME) else {
+    let Some(wrapper) = root.get_mut(HOOK_NAME) else {
         return Ok(());
     };
-    if !commands(entry)?.iter().all(|c| is_estado_hook(c)) {
-        return Err(format!(
-            "the '{HOOK_NAME}' hook entry holds commands that are not estado's"
-        ));
+    let wrapper = obj(wrapper, HOOK_NAME)?;
+    hook_items(wrapper)?; // shape check before touching anything
+    for (key, list) in wrapper.iter_mut() {
+        if key == "enabled" {
+            continue;
+        }
+        let list = list.as_array_mut().expect("checked above");
+        for e in list.iter_mut() {
+            if let Some(inner) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+                inner.retain(|h| !is_ours(h));
+            }
+        }
+        list.retain(|e| match e.get("hooks").and_then(Value::as_array) {
+            Some(inner) => !inner.is_empty(),
+            None => !is_ours(e),
+        });
     }
-    root.shift_remove(HOOK_NAME);
+    wrapper.retain(|k, l| k == "enabled" || l.as_array().is_some_and(|a| !a.is_empty()));
+    if wrapper.keys().all(|k| k == "enabled") {
+        root.shift_remove(HOOK_NAME);
+    }
     Ok(())
 }
 
