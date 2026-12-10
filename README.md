@@ -47,6 +47,8 @@ estado no-commit 9.1 ["why"]              this work needs no commit
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
+estado recall Q3                          what a viewer click does: ask Q3 again in the agent's chat
+estado wait                               background only: delivers recalled questions (Claude Code)
 ```
 
 `-C PATH` (before the command) targets a project from another folder.
@@ -59,7 +61,8 @@ the list of all registered projects.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open its card (times, progress, questions, decisions, delivery, history; `j`/`k` scroll, `Esc` goes back to where you were); on the plans and projects screens: open the selected plan or project |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open its card (times, progress, questions, decisions, delivery, history; `j`/`k` scroll, `Esc` goes back to where you were). A click counts when the button is released on the line it went down on, so a drag does not send anything |
+| `Enter` | on the plans and projects screens: open the selected plan or project (no click there) |
 | `Esc` | go back |
 | `t` | timeline |
 | `p` | past plans |
@@ -68,7 +71,21 @@ the list of all registered projects.
 | `q`, Ctrl-C | quit |
 
 While the viewer runs it captures the mouse, so selecting terminal text needs Option held
-(macOS) or Shift held (most Linux terminals).
+(macOS) or Shift held (most Linux terminals). It restores the terminal on quit, on a
+panic, and on SIGTERM or SIGHUP. If it is killed with SIGKILL the terminal can stay in
+mouse mode (escape codes appear when you move the mouse): run `reset`.
+
+### Asking a question again
+
+Clicking an open question records a recall in the log; the agent then asks it again in its
+chat, and answers go through `estado answer` as usual.
+
+- **Claude Code:** the session-start hook tells the agent to keep `estado wait` running in the
+  background, so the question arrives within about a second, even while the agent is idle.
+  One waiter per session; `/clear` starts a fresh one. If the session is gone, the next
+  prompt or session start delivers it.
+- **Codex and Antigravity:** there is no background waiter yet. The question arrives with
+  your next message (the prompt hook), and the viewer says it is queued, not sent.
 
 Status icons: ⬜ defined, 🔄 in progress, ⏳ stalled, ✅ done, ❌ failed, 🚫 cancelled.
 

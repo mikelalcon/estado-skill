@@ -331,6 +331,18 @@ fn pad_bar(work: i64, wait: i64, bw: usize) -> (usize, usize) {
 /// The whole card body (inside the box), wrapped to `width` columns. Never panics; no line
 /// is wider than `width`.
 pub fn lines(plan: &Plan, id: TaskId, now: ZonedDateTime, width: usize) -> Vec<Line<'static>> {
+    lines_with(plan, id, now, width, false)
+}
+
+/// Like `lines`; `on_remote` is the viewer's git check that the task's commit is on a
+/// remote branch, so the card and the project row agree on the 🌐 marker.
+pub fn lines_with(
+    plan: &Plan,
+    id: TaskId,
+    now: ZonedDateTime,
+    width: usize,
+    on_remote: bool,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let Some(task) = plan.task(id) else {
         for l in wrap("", &format!("Task {id} is no longer in this plan"), width) {
@@ -501,7 +513,21 @@ pub fn lines(plan: &Plan, id: TaskId, now: ZonedDateTime, width: usize) -> Vec<L
 
     // Questions, decisions, delivery.
     let mut sec: Vec<Line<'static>> = Vec::new();
-    for q in plan.questions.values().filter(|q| q.task == Some(id)) {
+    // Its own questions, plus the one it is stalled on even when that belongs elsewhere.
+    let mut qids: Vec<QId> = plan
+        .questions
+        .values()
+        .filter(|q| q.task == Some(id))
+        .map(|q| q.q)
+        .collect();
+    if let Some(Stall::Question(q)) = &task.stall
+        && plan.questions.contains_key(q)
+        && !qids.contains(q)
+    {
+        qids.push(*q);
+        qids.sort();
+    }
+    for q in qids.iter().filter_map(|q| plan.questions.get(q)) {
         let (icon, state) = match q.state {
             QState::Open => ("❓", "OPEN"),
             QState::Answered(_) => ("✅", "ANSWERED"),
@@ -521,7 +547,11 @@ pub fn lines(plan: &Plan, id: TaskId, now: ZonedDateTime, width: usize) -> Vec<L
             }
         }
     }
-    for d in plan.decisions.iter().filter(|d| d.task == Some(id)) {
+    for d in plan
+        .decisions
+        .iter()
+        .filter(|d| d.task == Some(id) || d.q.is_some_and(|q| qids.contains(&q)))
+    {
         for l in wrap(&format!("{} {}  ", glyphs::DECISION, d.d), &d.text, width) {
             sec.push(Line::raw(l));
         }
@@ -538,6 +568,8 @@ pub fn lines(plan: &Plan, id: TaskId, now: ZonedDateTime, width: usize) -> Vec<L
     }
     if let Some(p) = &task.pushed {
         delivery.push(format!("🌐 {p}"));
+    } else if on_remote {
+        delivery.push("🌐 on a remote branch".into());
     }
     if let Some(pr) = &task.pr {
         delivery.push(format!("🔀 #{}", pr.trim_start_matches('#')));
@@ -610,10 +642,16 @@ fn inner(body: Rect) -> Rect {
 }
 
 /// How far the card can scroll in `area`.
-pub fn max_scroll(plan: &Plan, id: TaskId, now: &ZonedDateTime, area: Rect) -> u16 {
+pub fn max_scroll(
+    plan: &Plan,
+    id: TaskId,
+    now: &ZonedDateTime,
+    area: Rect,
+    on_remote: bool,
+) -> u16 {
     let (body, _) = split(area);
     let inner = inner(body);
-    let n = lines(plan, id, now.clone(), inner.width as usize).len();
+    let n = lines_with(plan, id, now.clone(), inner.width as usize, on_remote).len();
     n.saturating_sub(inner.height as usize)
         .min(u16::MAX as usize) as u16
 }
@@ -625,6 +663,7 @@ pub fn render(
     id: TaskId,
     now: &ZonedDateTime,
     scroll: u16,
+    on_remote: bool,
 ) {
     let (body, footer) = split(area);
     let (left, right, _) = title_parts(plan, id, body.width as usize);
@@ -636,7 +675,7 @@ pub fn render(
     );
     let inner = block.inner(body);
     f.render_widget(block, body);
-    let all = lines(plan, id, now.clone(), inner.width as usize);
+    let all = lines_with(plan, id, now.clone(), inner.width as usize, on_remote);
     let max = all.len().saturating_sub(inner.height as usize);
     let scroll = (scroll as usize).min(max) as u16;
     f.render_widget(Paragraph::new(all).scroll((scroll, 0)), inner);
@@ -687,6 +726,43 @@ mod tests {
             .iter()
             .map(|l| l.to_string())
             .collect()
+    }
+
+    #[test]
+    fn card_lists_the_question_it_is_stalled_on_and_decisions_through_it() {
+        let p = plan_of(
+            "# estado log v1\n\
+2026-12-10T09:00:00+00:00 NEW_TASK 1 \"A\"\n\
+2026-12-10T09:00:00+00:00 NEW_TASK 2 \"B\"\n\
+2026-12-10T09:01:00+00:00 OPEN_QUESTION Q1 1 \"Which cache?\"\n\
+2026-12-10T09:02:00+00:00 OPEN_QUESTION Q2 \"Ship it?\"\n\
+2026-12-10T09:03:00+00:00 SUBTASK_STARTED 2\n\
+2026-12-10T09:04:00+00:00 SUBTASK_STALLED 2 Q1\n\
+2026-12-10T09:05:00+00:00 DECISION D1 Q1 \"use lru\"\n",
+        );
+        let all = text(&p, "2", 80).join("\n");
+        assert!(all.contains("Q1 OPEN"), "{all}");
+        assert!(all.contains("Which cache?"), "{all}");
+        assert!(all.contains("use lru"), "{all}");
+        assert!(!all.contains("Ship it?"), "{all}");
+    }
+
+    #[test]
+    fn card_shows_the_remote_marker_the_row_shows() {
+        let p = plan_of(
+            "# estado log v1\n\
+2026-12-10T09:00:00+00:00 NEW_TASK 1 \"A\"\n\
+2026-12-10T09:01:00+00:00 SUBTASK_COMMITTED 1 abc1234\n",
+        );
+        let get = |remote| {
+            lines_with(&p, "1".parse().unwrap(), now(), 80, remote)
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!get(false).contains('🌐'));
+        assert!(get(true).contains("🌐 on a remote branch"));
     }
 
     fn text(plan: &Plan, id: &str, w: usize) -> Vec<String> {

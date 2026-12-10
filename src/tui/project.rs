@@ -487,6 +487,9 @@ struct App {
     /// Where the open task card came from: screen, scroll, selection, selection index,
     /// and the plan the card reads from (pinned, so a new plan does not switch it).
     card_from: Option<(Screen, u16, Option<Target>, usize, usize)>,
+    /// What the left button went down on: a click activates on release over the
+    /// same line, so a drag (text selection) never sends a recall.
+    pressed: Option<Target>,
 }
 
 impl App {
@@ -512,6 +515,7 @@ impl App {
             selected: None,
             sel_index: 0,
             area: Rect::new(0, 0, 80, 24),
+            pressed: None,
             home,
             rows: Vec::new(),
             last_all: Instant::now(),
@@ -644,9 +648,9 @@ impl App {
     /// A live reload may have shrunk the open card: keep its scroll inside it.
     fn clamp_card_scroll(&mut self) {
         if let Screen::Card(id) = self.screen {
-            let max = self
-                .card_plan()
-                .map_or(0, |p| card::max_scroll(p, id, &clock::now(), self.area));
+            let max = self.card_plan().map_or(0, |p| {
+                card::max_scroll(p, id, &clock::now(), self.area, self.on_remote(id))
+            });
             self.scroll = self.scroll.min(max);
         }
     }
@@ -809,7 +813,7 @@ impl App {
             return;
         };
         let notice = match commands::run_write(store, &Cmd::Recall { q }, root) {
-            Ok(_) => format!("{q} sent to the agent"),
+            Ok(_) => format!("{q} queued for the agent"),
             Err(CmdError::Usage(m)) if m.contains("is not open") => {
                 format!("{q} is no longer open")
             }
@@ -834,16 +838,31 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
+                self.pressed = self
+                    .project_view()
+                    .and_then(|v| target_at(&v, area, m.column, m.row));
+                if let Some(t) = self.pressed {
+                    self.select(t);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let pressed = self.pressed.take();
                 let hit = self
                     .project_view()
                     .and_then(|v| target_at(&v, area, m.column, m.row));
-                if let Some(t) = hit {
-                    self.select(t);
+                if let (Some(t), Some(p)) = (hit, pressed)
+                    && t == p
+                {
                     self.activate(t);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The project row's git check for this task, so the card shows the same 🌐.
+    fn on_remote(&self, id: TaskId) -> bool {
+        self.delivery.get(&id).is_some_and(|d| d.on_remote)
     }
 
     fn last_plan(&self) -> usize {
@@ -871,7 +890,15 @@ impl App {
             Screen::Plans => plans::render_plans(f, area, &self.board, self.cursor),
             Screen::Card(id) => {
                 if let Some(p) = self.card_plan() {
-                    card::render(f, area, p, id, &clock::now(), self.scroll);
+                    card::render(
+                        f,
+                        area,
+                        p,
+                        id,
+                        &clock::now(),
+                        self.scroll,
+                        self.on_remote(id),
+                    );
                 }
             }
         }
@@ -902,9 +929,9 @@ impl App {
                 .plans
                 .get(i)
                 .map_or(0, |p| timeline::max_scroll(p, area)),
-            Screen::Card(id) => self
-                .card_plan()
-                .map_or(0, |p| card::max_scroll(p, id, &clock::now(), area)),
+            Screen::Card(id) => self.card_plan().map_or(0, |p| {
+                card::max_scroll(p, id, &clock::now(), area, self.on_remote(id))
+            }),
             Screen::Plans | Screen::All => 0,
         };
         let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
@@ -968,9 +995,53 @@ impl App {
     }
 }
 
+/// Does this mouse event do anything? Plain moves and drags do not.
+fn mouse_changes_screen(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+    )
+}
+
+/// Set by SIGTERM/SIGHUP: the loop then leaves normally, so the terminal is restored
+/// (raw mode, alternate screen, mouse capture) instead of left in mouse mode.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn request_stop(_sig: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn stop_signals() -> [libc::c_int; 2] {
+    [libc::SIGTERM, libc::SIGHUP]
+}
+
+fn install_stop_handlers() {
+    for sig in stop_signals() {
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        unsafe {
+            libc::signal(sig, request_stop as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+fn restore_stop_handlers() {
+    for sig in stop_signals() {
+        // SAFETY: back to the default action.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+    }
+}
+
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let mut dirty = true;
     loop {
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
@@ -987,7 +1058,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
                 Event::Mouse(m) => {
                     let size = terminal.size()?;
                     app.mouse(m, Rect::new(0, 0, size.width, size.height));
-                    dirty = true;
+                    // Mouse capture reports every move; only these change the screen.
+                    dirty |= mouse_changes_screen(m.kind);
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}
@@ -1013,8 +1085,10 @@ pub fn run(start: Start) -> std::io::Result<()> {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
         previous(info);
     }));
+    install_stop_handlers();
     let result = crossterm::execute!(std::io::stdout(), EnableMouseCapture)
         .and_then(|()| event_loop(&mut terminal, &mut app));
+    restore_stop_handlers();
     let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
@@ -1509,16 +1583,29 @@ pub(crate) mod tests {
         log_text(d).matches("QUESTION_RECALLED").count()
     }
 
-    fn click(app: &mut App, x: u16, y: u16) {
+    fn button(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
         app.mouse(
             MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
+                kind,
                 column: x,
                 row: y,
                 modifiers: KeyModifiers::NONE,
             },
             Rect::new(0, 0, 80, 20),
         );
+    }
+
+    fn mouse_down(app: &mut App, x: u16, y: u16) {
+        button(app, MouseEventKind::Down(MouseButton::Left), x, y);
+    }
+
+    fn mouse_up(app: &mut App, x: u16, y: u16) {
+        button(app, MouseEventKind::Up(MouseButton::Left), x, y);
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        mouse_down(app, x, y);
+        mouse_up(app, x, y);
     }
 
     fn wheel(app: &mut App, kind: MouseEventKind) {
@@ -1594,6 +1681,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drag_selects_but_never_recalls() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let y1 = row_of(&app, "Keep it?");
+        let y2 = row_of(&app, "beta");
+        // Down on the question, released on another line: no recall.
+        mouse_down(&mut app, 4, y1);
+        assert_eq!(app.selected, Some(q(1)), "the press still selects");
+        mouse_up(&mut app, 4, y2);
+        assert_eq!(recalled(&d), 0);
+        // A release with no press of ours (the press was elsewhere) does nothing.
+        mouse_up(&mut app, 4, y1);
+        assert_eq!(recalled(&d), 0);
+        // Down and up on the same line is a click.
+        click(&mut app, 4, y1);
+        assert_eq!(recalled(&d), 1);
+    }
+
+    #[test]
+    fn only_clicks_and_wheel_redraw() {
+        assert!(mouse_changes_screen(MouseEventKind::Down(
+            MouseButton::Left
+        )));
+        assert!(mouse_changes_screen(MouseEventKind::Up(MouseButton::Left)));
+        assert!(mouse_changes_screen(MouseEventKind::ScrollDown));
+        assert!(mouse_changes_screen(MouseEventKind::ScrollUp));
+        assert!(!mouse_changes_screen(MouseEventKind::Moved));
+        assert!(!mouse_changes_screen(MouseEventKind::Drag(
+            MouseButton::Left
+        )));
+    }
+
+    #[test]
+    fn sigterm_and_sighup_ask_the_loop_to_leave() {
+        for sig in stop_signals() {
+            STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+            install_stop_handlers();
+            // SAFETY: raises a signal that now only sets a flag.
+            unsafe {
+                libc::raise(sig);
+            }
+            assert!(STOP.load(std::sync::atomic::Ordering::SeqCst), "{sig}");
+            restore_stop_handlers();
+        }
+        STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
     fn click_activates_question_and_ignores_other_lines() {
         let (d, mut app) = app_with(SEL_LOG);
         for needle in [
@@ -1620,7 +1754,7 @@ pub(crate) mod tests {
         click(&mut app, 4, y);
         assert_eq!(app.selected, Some(q(1)));
         assert_eq!(recalled(&d), 1);
-        assert_eq!(app.notice.as_deref(), Some("Q1 sent to the agent"));
+        assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
         // A click on a task selects it and writes nothing.
         let y = row_of(&app, "beta");
         click(&mut app, 4, y);
@@ -1678,11 +1812,11 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(recalled(&d), 1);
-        assert_eq!(app.notice.as_deref(), Some("Q1 sent to the agent"));
+        assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
         let l = screen_lines(&app);
         assert!(find(&l, "Keep it?").contains('💬'), "{l:#?}");
         assert!(!find(&l, "Drop it?").contains('💬'), "{l:#?}");
-        assert_eq!(l.last().unwrap(), "Q1 sent to the agent", "{l:#?}");
+        assert_eq!(l.last().unwrap(), "Q1 queued for the agent", "{l:#?}");
         // Enter again: already pending, nothing more written.
         press(&mut app, KeyCode::Enter);
         assert_eq!(recalled(&d), 1);
