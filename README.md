@@ -43,6 +43,7 @@ estado decide [Q3] [9.1] "decision, and why"   -> D2
 estado committed 9.1 [sha]                default: HEAD
 estado pushed 9.1 [remote/branch]         default: upstream of the current branch
 estado pr 9.1 42
+estado no-commit 9.1 ["why"]              this work needs no commit
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
@@ -77,6 +78,9 @@ estado uninstall
 
 It removes only what `estado install` added, and takes the same `--claude`, `--codex` and
 `--antigravity` flags. Your project logs are not touched.
+
+The hooks call the binary by its absolute path: run `estado uninstall` before removing the binary,
+and re-run `estado install` if the binary moves.
 
 ## Manual steps
 
