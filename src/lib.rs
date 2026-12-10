@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod cli;
 pub mod clock;
 pub mod commands;
