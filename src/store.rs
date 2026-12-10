@@ -74,10 +74,22 @@ impl Store {
         now: &ZonedDateTime,
         f: impl FnOnce(&Board) -> Result<(Event, T), CmdError>,
     ) -> Result<T, CmdError> {
+        let stamp = crate::clock::stamp(now);
+        self.transact_many(|board| {
+            let (ev, out) = f(board)?;
+            Ok((vec![render_entry(&stamp, ev.name(), &ev.args())], out))
+        })
+    }
+
+    /// Under the lock, let `f` look at the board and return already-rendered
+    /// lines; all of them are appended in ONE write.
+    pub fn transact_many<T>(
+        &self,
+        f: impl FnOnce(&Board) -> Result<(Vec<String>, T), CmdError>,
+    ) -> Result<T, CmdError> {
         let lock = self.lock()?;
         let board = self.board()?;
-        let (ev, out) = f(&board)?;
-        let line = render_entry(&crate::clock::stamp(now), ev.name(), &ev.args()) + "\n";
+        let (lines, out) = f(&board)?;
         let p = self.log_path();
         let io = |e: std::io::Error| CmdError::Io(format!("cannot write {}: {e}", p.display()));
         let existed = p.exists();
@@ -91,7 +103,10 @@ impl Store {
             data.push_str(HEADER);
             data.push('\n');
         }
-        data.push_str(&line);
+        for line in &lines {
+            data.push_str(line);
+            data.push('\n');
+        }
         file.write_all(data.as_bytes()).map_err(io)?;
         drop(lock);
         Ok(out)

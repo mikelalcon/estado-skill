@@ -92,6 +92,13 @@ pub enum Event {
         id: String,
         folder: Option<String>,
     },
+    /// Written by `estado import` only: history after this line is reconstructed.
+    BackfillStart {
+        note: String,
+    },
+    BackfillEnd {
+        count: u32,
+    },
 }
 
 /// Every event spelling the log may contain (spec 5.4).
@@ -128,6 +135,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "QUESTION_RETIRED",
     "DECISION",
     "SESSION",
+    "BACKFILL_START",
+    "BACKFILL_END",
 ];
 
 fn word(s: impl ToString) -> Token {
@@ -168,6 +177,8 @@ impl Event {
             Event::Retire { .. } => "QUESTION_RETIRED",
             Event::Decide { .. } => "DECISION",
             Event::Session { .. } => "SESSION",
+            Event::BackfillStart { .. } => "BACKFILL_START",
+            Event::BackfillEnd { .. } => "BACKFILL_END",
         }
     }
 
@@ -249,6 +260,8 @@ impl Event {
                 opt_text(&mut v, folder);
                 v
             }
+            Event::BackfillStart { note } => vec![text(note)],
+            Event::BackfillEnd { count } => vec![word(count)],
         }
     }
 
@@ -339,6 +352,10 @@ impl Event {
                 agent: a.word()?,
                 id: a.word()?,
                 folder: a.opt_text(),
+            },
+            "BACKFILL_START" => Event::BackfillStart { note: a.text()? },
+            "BACKFILL_END" => Event::BackfillEnd {
+                count: a.word_as()?,
             },
             _ => return None,
         };

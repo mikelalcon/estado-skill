@@ -1,7 +1,7 @@
 use clap::Parser;
 use estado::cli::{Cli, Cmd};
 use estado::store::{CmdError, Store};
-use estado::{clock, commands, git, project, registry, status};
+use estado::{clock, commands, git, import, project, registry, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -49,6 +49,17 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             "{}",
             status::render(&store.board()?, &project::name(&root), &opts)
         );
+        return Ok(());
+    }
+    if let Cmd::Import { file, note } = cmd {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| CmdError::Io(format!("cannot read {}: {e}", file.display())))?;
+        let note = note.as_deref().unwrap_or(import::DEFAULT_NOTE);
+        let out = import::import(&Store::new(root), &text, note, &clock::now())?;
+        println!("{}", out.stdout);
+        if let Some(w) = out.warning {
+            eprintln!("warning: {w}");
+        }
         return Ok(());
     }
     let out = commands::run_write(&Store::new(root), cmd, &cwd)?;

@@ -129,6 +129,12 @@ pub enum Cmd {
         #[arg(num_args = 1..=3, allow_hyphen_values = true, value_name = "[QID] [TASK] TEXT")]
         args: Vec<String>,
     },
+    /// Backfill the log from a file of reconstructed history
+    Import {
+        file: PathBuf,
+        #[arg(allow_hyphen_values = true)]
+        note: Option<String>,
+    },
     Status {
         #[arg(long)]
         full: bool,

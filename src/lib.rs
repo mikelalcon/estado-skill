@@ -5,6 +5,7 @@ pub mod event;
 pub mod format;
 pub mod git;
 pub mod ids;
+pub mod import;
 pub mod project;
 pub mod registry;
 pub mod replay;

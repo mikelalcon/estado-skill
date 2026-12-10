@@ -74,6 +74,8 @@ pub struct TimelineItem {
     pub at: Option<Ts>,
     pub event: Option<Event>,
     pub raw: String,
+    /// True strictly between `BACKFILL_START` and `BACKFILL_END`.
+    pub reconstructed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +99,7 @@ pub struct Board {
     max_sub: HashMap<u32, u32>,
     max_q: u32,
     max_d: u32,
+    in_backfill: bool,
 }
 
 impl Plan {
@@ -371,6 +374,7 @@ impl Plan {
                     at,
                 });
             }
+            Event::BackfillStart { .. } | Event::BackfillEnd { .. } => {}
         }
     }
 
@@ -393,20 +397,33 @@ impl Task {
 }
 
 pub fn replay(lines: &[LogLine]) -> Board {
-    let mut board = Board {
-        plans: vec![Plan::new(1, None)],
-        last_at: None,
-        max_task: 0,
-        max_sub: HashMap::new(),
-        max_q: 0,
-        max_d: 0,
-    };
+    let mut board = Board::new();
     for line in lines {
+        board.push(line);
+    }
+    board
+}
+
+impl Board {
+    pub fn new() -> Board {
+        Board {
+            plans: vec![Plan::new(1, None)],
+            last_at: None,
+            max_task: 0,
+            max_sub: HashMap::new(),
+            max_q: 0,
+            max_d: 0,
+            in_backfill: false,
+        }
+    }
+
+    /// Replay one more log line onto the board.
+    pub fn push(&mut self, line: &LogLine) {
+        let reconstructed = self.in_backfill;
         let entry = match line {
-            LogLine::Comment(_) | LogLine::Blank => continue,
+            LogLine::Comment(_) | LogLine::Blank => return,
             LogLine::Malformed(raw) => {
-                board
-                    .plans
+                self.plans
                     .last_mut()
                     .expect("plan")
                     .timeline
@@ -414,35 +431,53 @@ pub fn replay(lines: &[LogLine]) -> Board {
                         at: None,
                         event: None,
                         raw: raw.clone(),
+                        reconstructed,
                     });
-                continue;
+                return;
             }
             LogLine::Entry(e) => e,
         };
-        board.last_at = Some(entry.at);
+        self.last_at = Some(entry.at);
         let event = Event::from_entry(entry);
         let raw = render_entry(&entry.ts, &entry.event, &entry.args);
         if let Some(ev) = &event {
-            board.note_ids(ev);
+            self.note_ids(ev);
         }
-        let plan = board.plans.last_mut().expect("plan");
+        let plan = self.plans.last_mut().expect("plan");
         plan.started.get_or_insert(entry.at);
         if let Some(ev) = &event {
             plan.apply(ev, entry.at);
         }
+        // The markers themselves are not reconstructed history.
+        let marker = matches!(
+            event,
+            Some(Event::BackfillStart { .. } | Event::BackfillEnd { .. })
+        );
         plan.timeline.push(TimelineItem {
             at: Some(entry.at),
             event: event.clone(),
             raw,
+            reconstructed: reconstructed && !marker,
         });
-        if let Some(Event::Clean { reason }) = event {
-            plan.ended = Some(entry.at);
-            plan.end_reason = reason;
-            let next = plan.number + 1;
-            board.plans.push(Plan::new(next, Some(entry.at)));
+        match event {
+            Some(Event::BackfillStart { .. }) => self.in_backfill = true,
+            Some(Event::BackfillEnd { .. }) => self.in_backfill = false,
+            Some(Event::Clean { reason }) => {
+                let plan = self.plans.last_mut().expect("plan");
+                plan.ended = Some(entry.at);
+                plan.end_reason = reason;
+                let next = plan.number + 1;
+                self.plans.push(Plan::new(next, Some(entry.at)));
+            }
+            _ => {}
         }
     }
-    board
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Board::new()
+    }
 }
 
 #[cfg(test)]
