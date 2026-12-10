@@ -8,4 +8,6 @@ pub mod ids;
 pub mod project;
 pub mod registry;
 pub mod replay;
+pub mod status;
 pub mod store;
+pub mod tui;

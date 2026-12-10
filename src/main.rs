@@ -1,7 +1,7 @@
 use clap::Parser;
 use estado::cli::{Cli, Cmd};
 use estado::store::{CmdError, Store};
-use estado::{commands, project, registry};
+use estado::{clock, commands, git, project, registry, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,13 +24,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target);
         }
-        Some(
-            c @ (Cmd::Status { .. }
-            | Cmd::All
-            | Cmd::Hook { .. }
-            | Cmd::Install(_)
-            | Cmd::Uninstall(_)),
-        ) => {
+        Some(c @ (Cmd::All | Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
             let verb = format!("{c:?}");
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
@@ -43,6 +37,20 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
     let root = project::find_root(&start, home.as_deref()).ok_or_else(|| {
         CmdError::Usage("no estado project here — run `estado init` first".into())
     })?;
+    if let Cmd::Status { full } = cmd {
+        let store = Store::new(root.clone());
+        let opts = status::StatusOpts {
+            full: *full,
+            now: clock::now().timestamp(),
+            home: home.clone(),
+            git_repo: git::is_repo(&root),
+        };
+        print!(
+            "{}",
+            status::render(&store.board()?, &project::name(&root), &opts)
+        );
+        return Ok(());
+    }
     let out = commands::run_write(&Store::new(root), cmd, &cwd)?;
     println!("{}", out.stdout);
     if let Some(w) = out.warning {

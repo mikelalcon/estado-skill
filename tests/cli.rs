@@ -360,7 +360,7 @@ fn init_refuses_home_and_stubs_exit_2() {
             "refusing to init in your home folder",
         ));
     assert!(!home.join(".estado/log").exists());
-    for v in ["status", "all", "install"] {
+    for v in ["all", "install"] {
         estado(&home, &home)
             .arg(v)
             .assert()
