@@ -166,22 +166,24 @@ pub fn run(
     }
 
     if let Some(id) = &input.session_id {
-        let _ = store.transact_at(now, |b| {
-            let known = b.current().sessions.iter().any(|s| &s.id == id);
-            let ev = Event::Session {
+        let res = store.transact_opt_at(now, |b| {
+            if b.current().sessions.iter().any(|s| &s.id == id) {
+                return Ok(None);
+            }
+            Ok(Some(Event::Session {
                 agent: agent.name().to_string(),
                 id: id.clone(),
                 folder: Some(input.cwd.display().to_string()),
-            };
-            if known {
-                Err(crate::store::CmdError::Usage("known".into()))
-            } else {
-                Ok((ev, ()))
-            }
+            }))
         });
+        if let Err(e) = res {
+            eprintln!("estado hook: cannot record session: {e}");
+        }
     }
-    if let Some(h) = home {
-        let _ = registry::add(h, &root);
+    if let Some(h) = home
+        && let Err(e) = registry::add(h, &root)
+    {
+        eprintln!("estado hook: cannot register project: {e}");
     }
 
     match event {

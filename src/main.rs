@@ -17,6 +17,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<(), CmdError> {
+    if let Some(Cmd::Hook { agent, event }) = &cli.cmd {
+        run_hook(agent, event);
+        return Ok(());
+    }
     let cwd = std::env::current_dir()
         .map_err(|e| CmdError::Io(format!("cannot read current folder: {e}")))?;
     let cmd = match &cli.cmd {
@@ -24,11 +28,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target);
         }
-        Some(Cmd::Hook { agent, event }) => {
-            run_hook(agent, event);
-            return Ok(());
-        }
-        Some(c @ (Cmd::All | Cmd::Install(_) | Cmd::Uninstall(_))) => {
+        Some(c @ (Cmd::All | Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
             let verb = format!("{c:?}");
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));

@@ -312,3 +312,82 @@ fn antigravity_stop_shape() {
     );
     assert_eq!(out, "");
 }
+
+#[test]
+fn turn_file_name_is_sanitised() {
+    let (_d, root, home) = project();
+    let s = format!(r#"{{"session_id":"a/b c","cwd":"{}"}}"#, root.display());
+    hook(&root, &home, "claude", "prompt", &s);
+    assert!(root.join(".estado/turn/a_b_c").is_file());
+    hook(
+        &root,
+        &home,
+        "claude",
+        "prompt",
+        &format!(r#"{{"cwd":"{}"}}"#, root.display()),
+    );
+    assert!(root.join(".estado/turn/default").is_file());
+}
+
+#[test]
+fn codex_prompt_and_stop() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    assert_eq!(
+        hook(&root, &home, "codex", "prompt", &stdin_for(&root, "")),
+        (0, String::new())
+    );
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    let (_, out) = hook(&root, &home, "codex", "stop", &stdin_for(&root, ""));
+    assert_eq!(json(&out)["decision"], "block");
+}
+
+#[test]
+fn garbage_stdin_in_a_project() {
+    let (_d, root, home) = project();
+    assert_eq!(hook(&root, &home, "claude", "prompt", "garbage").0, 0);
+    let (code, out) = hook(&root, &home, "claude", "session-start", "garbage");
+    assert_eq!(code, 0);
+    assert!(
+        json(&out)["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .starts_with("estado · ")
+    );
+    assert!(sessions(&root).is_empty());
+}
+
+#[test]
+fn exits_zero_from_a_deleted_cwd() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let gone = base.join("gone");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&gone).unwrap();
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("estado"));
+    use std::os::unix::process::CommandExt;
+    let gone2 = gone.clone();
+    // Delete the directory between fork and exec's chdir target is not portable;
+    // instead chdir into it from the child's pre_exec, then remove it from there.
+    unsafe {
+        c.pre_exec(move || {
+            std::env::set_current_dir(&gone2)?;
+            std::fs::remove_dir(&gone2)
+        });
+    }
+    c.args(["hook", "claude", "session-start"])
+        .env("HOME", &home)
+        .env("TZ", "UTC")
+        .stdin(std::process::Stdio::null());
+    let Ok(o) = c.output() else { return };
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.stdout.is_empty());
+}

@@ -81,6 +81,21 @@ impl Store {
         })
     }
 
+    /// Like `transact_at`, but `f` may return `None` to skip: nothing is written.
+    pub fn transact_opt_at(
+        &self,
+        now: &ZonedDateTime,
+        f: impl FnOnce(&Board) -> Result<Option<Event>, CmdError>,
+    ) -> Result<bool, CmdError> {
+        let stamp = crate::clock::stamp(now);
+        self.transact_many(|board| {
+            Ok(match f(board)? {
+                Some(ev) => (vec![render_entry(&stamp, ev.name(), &ev.args())], true),
+                None => (Vec::new(), false),
+            })
+        })
+    }
+
     /// Under the lock, let `f` look at the board and return already-rendered
     /// lines; all of them are appended in ONE write.
     pub fn transact_many<T>(
@@ -90,6 +105,9 @@ impl Store {
         let lock = self.lock()?;
         let board = self.board()?;
         let (lines, out) = f(&board)?;
+        if lines.is_empty() {
+            return Ok(out);
+        }
         let p = self.log_path();
         let io = |e: std::io::Error| CmdError::Io(format!("cannot write {}: {e}", p.display()));
         let existed = p.exists();
