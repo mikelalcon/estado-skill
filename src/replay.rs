@@ -173,21 +173,25 @@ impl Plan {
         }
     }
 
-    /// (done, total) over leaves: subtasks that are not cancelled, and tasks with no such
-    /// subtasks. Deleted tasks and subtasks of a cancelled parent are ignored.
-    pub fn counts(&self) -> (usize, usize) {
+    /// A leaf counts as one unit of work: a subtask whose parent is not cancelled, or a task
+    /// with no non-cancelled subtasks. Cancelled tasks are never leaves.
+    pub fn is_leaf(&self, t: &Task) -> bool {
         let cancelled = |t: &Task| t.status == Status::Cancelled;
+        if cancelled(t) {
+            return false;
+        }
+        match t.id.parent() {
+            Some(p) => !self.tasks.get(&p).is_some_and(cancelled),
+            None => self.children(t.id.task).into_iter().all(cancelled),
+        }
+    }
+
+    /// (done, total) over leaves. Deleted tasks are ignored.
+    pub fn counts(&self) -> (usize, usize) {
         let mut done = 0;
         let mut total = 0;
         for t in self.visible_tasks() {
-            if cancelled(t) {
-                continue;
-            }
-            let is_leaf = match t.id.parent() {
-                Some(p) => !self.tasks.get(&p).is_some_and(cancelled),
-                None => self.children(t.id.task).into_iter().all(cancelled),
-            };
-            if is_leaf {
+            if self.is_leaf(t) {
                 total += 1;
                 if t.status == Status::Done {
                     done += 1;
@@ -629,6 +633,29 @@ mod tests {
         assert_eq!(ids, vec![id("2")]);
         assert!(p.children(1).is_empty());
         assert_eq!(p.counts(), (0, 1));
+    }
+
+    #[test]
+    fn is_leaf_rule() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "cancelled parent""#,
+            r#"NEW_SUBTASK 1.1 "under cancelled""#,
+            r#"TASK_CANCELLED 1 "no""#,
+            r#"NEW_TASK 2 "parent""#,
+            r#"NEW_SUBTASK 2.1 "live""#,
+            r#"NEW_SUBTASK 2.2 "dead""#,
+            r#"SUBTASK_CANCELLED 2.2 "no""#,
+            r#"NEW_TASK 3 "solo""#,
+            r#"NEW_TASK 4 "all subs cancelled""#,
+            r#"NEW_SUBTASK 4.1 "x""#,
+            r#"SUBTASK_CANCELLED 4.1 "no""#,
+        ));
+        let p = b.current();
+        let leaf = |s: &str| p.is_leaf(p.task(id(s)).unwrap());
+        assert!(!leaf("1") && !leaf("1.1"));
+        assert!(!leaf("2") && leaf("2.1") && !leaf("2.2"));
+        assert!(leaf("3"));
+        assert!(leaf("4") && !leaf("4.1"));
     }
 
     #[test]

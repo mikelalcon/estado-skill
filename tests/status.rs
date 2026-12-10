@@ -184,3 +184,42 @@ fn last_shows_date_for_other_days() {
         "{out}"
     );
 }
+
+fn git_log_setup(log: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (d, root, home) = project();
+    git(&root, &["init"]);
+    std::fs::write(root.join(".estado/log"), log).unwrap();
+    (d, root, home)
+}
+
+#[test]
+fn cancelled_parent_subtasks_are_not_leaves() {
+    if !have_git() {
+        return;
+    }
+    let log = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"p\"\n\
+2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.1 \"done\"\n\
+2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.2 \"todo\"\n\
+2026-12-10T15:00:01+00:00 SUBTASK_DONE 1.1 \"ok\"\n\
+2026-12-10T15:00:02+00:00 TASK_CANCELLED 1 \"no\"\n";
+    let (_d, root, home) = git_log_setup(log);
+    let out = ok(&root, &home, &["status"]);
+    assert!(!out.contains("NOT_COMMITTED"), "{out}");
+    assert!(!out.contains("NEXT"), "{out}");
+}
+
+#[test]
+fn done_parent_with_all_subtasks_cancelled_is_a_leaf() {
+    if !have_git() {
+        return;
+    }
+    let log = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"p\"\n\
+2026-12-10T15:00:00+00:00 NEW_SUBTASK 1.1 \"x\"\n\
+2026-12-10T15:00:01+00:00 SUBTASK_CANCELLED 1.1 \"no\"\n\
+2026-12-10T15:00:02+00:00 TASK_DONE 1 \"ok\"\n";
+    let (_d, root, home) = git_log_setup(log);
+    let out = ok(&root, &home, &["status"]);
+    assert!(out.lines().any(|l| l == "NOT_COMMITTED 1"), "{out}");
+}

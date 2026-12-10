@@ -80,15 +80,6 @@ fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
         .collect()
 }
 
-/// Leaf rule as in `Plan::counts`: a subtask, or a task without live subtasks.
-fn is_leaf(plan: &Plan, t: &Task) -> bool {
-    t.id.is_sub()
-        || plan
-            .children(t.id.task)
-            .iter()
-            .all(|c| c.status == Status::Cancelled)
-}
-
 fn stalled_line(plan: &Plan, t: &Task) -> String {
     let mut s = format!("STALLED {} {}", t.id, quote(&t.title));
     match &t.stall {
@@ -182,7 +173,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     let mut tail = Vec::new();
     let next: Vec<String> = tasks
         .iter()
-        .filter(|t| t.status == Status::Defined && is_leaf(plan, t))
+        .filter(|t| t.status == Status::Defined && plan.is_leaf(t))
         .take(3)
         .map(|t| format!("{} {}", t.id, quote(&t.title)))
         .collect();
@@ -192,7 +183,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     if opts.git_repo {
         let ids: Vec<String> = tasks
             .iter()
-            .filter(|t| t.status == Status::Done && t.commits.is_empty() && is_leaf(plan, t))
+            .filter(|t| t.status == Status::Done && t.commits.is_empty() && plan.is_leaf(t))
             .map(|t| t.id.to_string())
             .collect();
         if !ids.is_empty() {
