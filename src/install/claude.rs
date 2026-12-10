@@ -112,7 +112,14 @@ fn strip_estado(entries: &mut Vec<Value>) -> Option<usize> {
             keep.push(e);
             continue;
         }
-        let pure = cmds.iter().all(|c| is_estado_hook(c));
+        let pure = e.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
+            hs.iter().all(|h| {
+                h.get("type").and_then(Value::as_str) == Some("command")
+                    && h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_estado_hook)
+            })
+        });
         if pure {
             first_pure.get_or_insert(keep.len());
             continue;
@@ -179,10 +186,10 @@ fn uninstall(v: &mut Value) -> Result<(), String> {
         }
         let any = !emptied.is_empty();
         for name in emptied {
-            hooks.remove(&name);
+            hooks.shift_remove(&name);
         }
         if any && hooks.is_empty() {
-            root.remove("hooks");
+            root.shift_remove("hooks");
         }
     }
     remove_from(root, "permissions", "allow", ALLOW)?;
@@ -207,10 +214,10 @@ fn remove_from(
         list.retain(|x| x != item);
         if list.len() != before {
             if list.is_empty() {
-                o.remove(inner);
+                o.shift_remove(inner);
             }
             if o.is_empty() {
-                root.remove(outer);
+                root.shift_remove(outer);
             }
         }
     }

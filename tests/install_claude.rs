@@ -211,3 +211,230 @@ fn exe_with_spaces_is_quoted_and_recognised() {
         commands(&settings(h), "Stop").contains(&"\"/a b/estado\" hook claude stop".to_string())
     );
 }
+
+fn estado_cmds(v: &Value, event: &str) -> Vec<String> {
+    commands(v, event)
+        .into_iter()
+        .filter(|c| c.contains(" hook claude "))
+        .collect()
+}
+
+#[test]
+fn all_three_hooks_are_written() {
+    let home = setup(None);
+    let h = home.path();
+    run(h, &["install", "--claude"]).code(0);
+    let s = settings(h);
+    for (event, arg) in [
+        ("SessionStart", "session-start"),
+        ("UserPromptSubmit", "prompt"),
+        ("Stop", "stop"),
+    ] {
+        let c = estado_cmds(&s, event);
+        assert_eq!(c.len(), 1, "{event}");
+        assert!(c[0].ends_with(&format!(" hook claude {arg}")), "{c:?}");
+    }
+    assert_eq!(
+        s["hooks"]["SessionStart"][0]["matcher"],
+        "startup|resume|compact|clear"
+    );
+    assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
+}
+
+#[test]
+fn user_entries_are_kept_and_replacement_is_in_place() {
+    let user = |c: &str| json!({"hooks": [{"type": "command", "command": c}]});
+    let start = json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]});
+    let old = json!({"hooks": [{"type": "command", "command": "/old/estado hook claude stop"}]});
+    let before = json!({"hooks": {
+        "SessionStart": [user("no matcher at all")],
+        "Stop": [user("first"), old, user("last")],
+        "SessionStart2": [start],
+    }});
+    let home = setup(Some(&before.to_string()));
+    let h = home.path();
+    run(h, &["install", "--claude"]).code(0);
+    let s = settings(h);
+    let stop = commands(&s, "Stop");
+    assert_eq!(stop.len(), 3);
+    assert_eq!(stop[0], "first");
+    assert!(stop[1].ends_with(" hook claude stop") && !stop[1].contains("/old/"));
+    assert_eq!(stop[2], "last");
+    let ss = commands(&s, "SessionStart");
+    assert_eq!(ss[0], "no matcher at all");
+    assert_eq!(ss.len(), 2);
+    assert!(s["hooks"]["SessionStart"][0].get("matcher").is_none());
+    assert_eq!(
+        s["hooks"]["SessionStart2"],
+        before["hooks"]["SessionStart2"]
+    );
+}
+
+#[test]
+fn wrong_shape_settings_are_skipped() {
+    for text in [
+        "[]",
+        r#"{"hooks": 1}"#,
+        r#"{"permissions": {"allow": "x"}}"#,
+    ] {
+        let home = setup(Some(text));
+        let h = home.path();
+        run(h, &["install", "--claude"])
+            .code(3)
+            .stderr(predicates::str::contains("left untouched"));
+        assert_eq!(
+            fs::read_to_string(h.join(".claude/settings.json")).unwrap(),
+            text
+        );
+        assert!(!h.join(".claude/skills").exists());
+        assert_eq!(
+            fs::read_to_string(h.join(".claude/CLAUDE.md")).unwrap(),
+            "# mine"
+        );
+    }
+}
+
+#[test]
+fn stray_markers_leave_claude_md_untouched() {
+    let b = "<!-- estado:begin -->";
+    let e = "<!-- estado:end -->";
+    for text in [
+        format!("## My notes\nkeep me\n{b}\nhalf\n"),
+        format!("{b}\na\n{e}\nmid\n{b}\nb\n{e}\n"),
+        format!("{e}\nz\n{b}\n"),
+    ] {
+        for verb in ["install", "uninstall"] {
+            let home = setup(Some("{}"));
+            let h = home.path();
+            fs::write(h.join(".claude/CLAUDE.md"), &text).unwrap();
+            run(h, &[verb, "--claude"])
+                .code(3)
+                .stderr(predicates::str::contains(
+                    "unbalanced estado markers; left untouched",
+                ));
+            assert_eq!(
+                fs::read_to_string(h.join(".claude/CLAUDE.md")).unwrap(),
+                text
+            );
+            assert_eq!(
+                fs::read_to_string(h.join(".claude/settings.json")).unwrap(),
+                "{}"
+            );
+            assert!(!h.join(".claude/skills").exists());
+        }
+    }
+}
+
+#[test]
+fn order_and_format_survive_round_trip_and_noop_uninstall() {
+    let text = "{\n  \"zeta\": 1,\n  \"alpha\": {\n    \"b\": 2,\n    \"a\": 1\n  }\n}\n";
+    let home = setup(Some(text));
+    let h = home.path();
+    run(h, &["uninstall", "--claude"]).code(0);
+    assert_eq!(
+        fs::read_to_string(h.join(".claude/settings.json")).unwrap(),
+        text
+    );
+    assert!(
+        !h.join(".estado").exists(),
+        "nothing changed, nothing backed up"
+    );
+    run(h, &["install", "--claude"]).code(0);
+    let installed = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+    assert!(installed.starts_with("{\n  \"zeta\": 1,\n  \"alpha\""));
+    run(h, &["uninstall", "--claude"]).code(0);
+    assert_eq!(
+        fs::read_to_string(h.join(".claude/settings.json")).unwrap(),
+        text
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_files_stay_symlinks() {
+    use std::os::unix::fs::symlink;
+    let home = setup(None);
+    let h = home.path();
+    let dots = h.join("dotfiles");
+    fs::create_dir_all(&dots).unwrap();
+    fs::write(dots.join("settings.json"), SETTINGS).unwrap();
+    fs::write(dots.join("CLAUDE.md"), "# linked").unwrap();
+    fs::remove_file(h.join(".claude/CLAUDE.md")).unwrap();
+    symlink(dots.join("settings.json"), h.join(".claude/settings.json")).unwrap();
+    symlink(dots.join("CLAUDE.md"), h.join(".claude/CLAUDE.md")).unwrap();
+    run(h, &["install", "--claude"]).code(0);
+    for f in ["settings.json", "CLAUDE.md"] {
+        let meta = fs::symlink_metadata(h.join(".claude").join(f)).unwrap();
+        assert!(meta.file_type().is_symlink(), "{f}");
+    }
+    assert!(
+        fs::read_to_string(dots.join("settings.json"))
+            .unwrap()
+            .contains("Bash(estado:*)")
+    );
+    assert!(
+        fs::read_to_string(dots.join("CLAUDE.md"))
+            .unwrap()
+            .contains("estado:begin")
+    );
+    run(h, &["uninstall", "--claude"]).code(0);
+    assert!(
+        fs::symlink_metadata(h.join(".claude/settings.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(dots.join("CLAUDE.md")).unwrap(),
+        "# linked\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_mode_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = setup(Some(SETTINGS));
+    let h = home.path();
+    let p = h.join(".claude/settings.json");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    run(h, &["install", "--claude"]).code(0);
+    assert_eq!(
+        fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn mixed_estado_and_prompt_hook_keeps_the_prompt_hook() {
+    let mixed = json!({"hooks": {"Stop": [{"hooks": [
+        {"type": "prompt", "prompt": "check it"},
+        {"type": "command", "command": "/x/estado hook claude stop"}
+    ]}]}});
+    for verb in ["uninstall", "install"] {
+        let home = setup(Some(&mixed.to_string()));
+        let h = home.path();
+        run(h, &[verb, "--claude"]).code(0);
+        let s = settings(h);
+        let all: Vec<&Value> = s["hooks"]["Stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap())
+            .collect();
+        assert!(
+            all.iter()
+                .any(|h| h["type"] == "prompt" && h["prompt"] == "check it"),
+            "{verb}"
+        );
+        let estado = all
+            .iter()
+            .filter(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("hook claude stop"))
+            })
+            .count();
+        assert_eq!(estado, usize::from(verb == "install"), "{verb}");
+    }
+}

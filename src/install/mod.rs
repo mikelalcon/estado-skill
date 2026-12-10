@@ -113,6 +113,9 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
         },
         Op::UpsertBlock { path, block } => {
             let old = read_opt(path)?;
+            if !ops::markers_balanced(old.as_deref().unwrap_or("")) {
+                return Ok(Err(unbalanced(path)));
+            }
             let new = ops::upsert_block(old.as_deref().unwrap_or(""), block);
             Plan::Write {
                 path: path.clone(),
@@ -126,6 +129,9 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
                     path: PathBuf::new(),
                 }));
             };
+            if !ops::markers_balanced(&old) {
+                return Ok(Err(unbalanced(path)));
+            }
             let new = ops::remove_block(&old);
             Plan::Write {
                 path: path.clone(),
@@ -157,8 +163,16 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
             if let Err(why) = claude::apply_edit(edit, &mut v) {
                 return Ok(Err(format!("{}: {why}; left untouched", path.display())));
             }
-            let mut new = serde_json::to_string_pretty(&v).expect("json serializes");
-            new.push('\n');
+            let new = match &old {
+                Some(text) if serde_json::from_str::<Value>(text).ok().as_ref() == Some(&v) => {
+                    text.clone()
+                }
+                _ => {
+                    let mut n = serde_json::to_string_pretty(&v).expect("json serializes");
+                    n.push('\n');
+                    n
+                }
+            };
             Plan::Write {
                 path: path.clone(),
                 old,
@@ -167,6 +181,13 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
         }
         Op::RemovePath { path } => Plan::Remove { path: path.clone() },
     }))
+}
+
+fn unbalanced(path: &Path) -> String {
+    format!(
+        "{} has unbalanced estado markers; left untouched",
+        path.display()
+    )
 }
 
 fn files_under(path: &Path, out: &mut Vec<PathBuf>) {
@@ -225,21 +246,42 @@ fn backup(path: &Path, home: &Path, stamp: &str) -> Result<PathBuf, CmdError> {
     }
 }
 
-/// Write via a temp file in the same folder, then rename.
+/// Write via a temp file in the folder of the real target (a symlink is followed, not
+/// replaced), created with the target's mode, then rename.
 fn write_atomic(path: &Path, content: &str) -> Result<(), CmdError> {
-    let parent = path.parent().expect("has parent");
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let real = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path).map_err(|e| io(path, "resolve", e))?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = real.parent().expect("has parent");
     fs::create_dir_all(parent).map_err(|e| io(parent, "create folder", e))?;
     let tmp = parent.join(format!(
         ".{}.estado-tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        real.file_name().unwrap_or_default().to_string_lossy()
     ));
-    fs::write(&tmp, content).map_err(|e| io(&tmp, "write", e))?;
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    fs::rename(&tmp, path).map_err(|e| {
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(
+        fs::metadata(&real)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o644),
+    );
+    let result = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|_| f.sync_all()));
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
-        io(path, "replace", e)
+        return Err(io(&tmp, "write", e));
+    }
+    fs::rename(&tmp, &real).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io(&real, "replace", e)
     })
 }
 
@@ -260,6 +302,25 @@ pub fn apply(ops: &[Op], home: &Path, stamp: &str, dry_run: bool) -> Result<Repo
         return Ok(report);
     }
     let mut backup_dirs: Vec<PathBuf> = Vec::new();
+    if let Err(e) = run_plans(plans, home, stamp, dry_run, &mut report, &mut backup_dirs) {
+        report.errors.push(e.to_string());
+        report.failed = true;
+    }
+    for d in backup_dirs {
+        report.messages.push(format!("backup  {}", d.display()));
+    }
+    Ok(report)
+}
+
+/// Do the planned writes. On error the report keeps the lines for what already changed.
+fn run_plans(
+    plans: Vec<Plan>,
+    home: &Path,
+    stamp: &str,
+    dry_run: bool,
+    report: &mut Report,
+    backup_dirs: &mut Vec<PathBuf>,
+) -> Result<(), CmdError> {
     let note_backup = |d: PathBuf, dirs: &mut Vec<PathBuf>| {
         if !dirs.contains(&d) {
             dirs.push(d);
@@ -286,7 +347,7 @@ pub fn apply(ops: &[Op], home: &Path, stamp: &str, dry_run: bool) -> Result<Repo
                 }
                 if old.is_some() {
                     let d = backup(&path, home, stamp)?;
-                    note_backup(d, &mut backup_dirs);
+                    note_backup(d, backup_dirs);
                 }
                 write_atomic(&path, &new)?;
                 report.messages.push(format!("{verb}  {}", path.display()));
@@ -309,7 +370,7 @@ pub fn apply(ops: &[Op], home: &Path, stamp: &str, dry_run: bool) -> Result<Repo
                 }
                 for f in &files {
                     let d = backup(f, home, stamp)?;
-                    note_backup(d, &mut backup_dirs);
+                    note_backup(d, backup_dirs);
                 }
                 if path.is_dir() {
                     fs::remove_dir_all(&path).map_err(|e| io(&path, "remove", e))?;
@@ -320,8 +381,5 @@ pub fn apply(ops: &[Op], home: &Path, stamp: &str, dry_run: bool) -> Result<Repo
             }
         }
     }
-    for d in backup_dirs {
-        report.messages.push(format!("backup  {}", d.display()));
-    }
-    Ok(report)
+    Ok(())
 }
