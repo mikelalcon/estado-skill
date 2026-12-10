@@ -25,6 +25,7 @@ At session start you may get an estado summary injected by a hook. If not, run
 ## Commands
 
 `add`, `ask` and `decide` print the new id. Use that id afterwards; never guess ids.
+`[x]` means optional: leave it out or write the value, never the brackets.
 
 ```
 estado init                               start the log in the current folder
@@ -40,7 +41,7 @@ estado fail 9.1 "reason"
 estado cancel 9.1 "reason"                decided not to do it (stays visible)
 estado rename 9.1 "new title"
 estado delete 9.1 ["reason"]              created by mistake (hidden)
-estado ask ["task"] "question"            -> Q3   (task id first, optional)
+estado ask [9.2] "question"               -> Q3   (task id first, optional)
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
 estado decide [Q3] [9.1] "decision, and why"   -> D2
@@ -77,6 +78,8 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
   meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
 - Every question you ask the user goes through `estado ask` first. When they answer,
   `estado answer`. When their reply makes a question moot, `estado retire`.
+- A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.
+  After the answer: `estado answer Q3 "…"`, then `estado resume 9.2`.
 - When a choice changes the plan, `estado decide` with a one-line reason.
 - After committing: `estado committed ID`. After pushing or opening a PR: `estado pushed` / `estado pr`.
 - Starting over: retire questions that no longer matter, then `estado clean "reason"`.
@@ -110,7 +113,8 @@ applies late), reconstruct what you can before continuing:
 1. Gather it from the conversation, plan files and `git log`: tasks and their states,
    commits (sha and time), decisions made, questions still waiting for the user.
 2. Write it with your file tool to `.estado/backfill.txt`, one event per line in the log
-   format, with ids you number yourself and timestamps where you know them
+   format, with ids you number yourself (above any id already in `estado status`)
+   and timestamps where you know them
    (git commit times are good; a line without a timestamp inherits the previous one):
 
    ```
@@ -125,6 +129,7 @@ applies late), reconstruct what you can before continuing:
 
 3. Run `estado import .estado/backfill.txt "reconstructed from <where>"`. It checks the
    whole file and lists every bad line by number; fix them and run it again.
+   Delete `.estado/backfill.txt` once the import succeeds.
 
 Don't invent detail you don't have: leave out times you don't know, and skip tasks you
 can't place. The viewer marks imported lines as reconstructed. The full line format is
