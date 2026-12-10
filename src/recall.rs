@@ -20,7 +20,12 @@ pub enum Waited {
 }
 
 /// Printed after the delivered questions, where the agent acts on them.
-pub const RESTART: &str = "First start `estado wait` in the background again, then ask.";
+pub fn restart_line(root: &std::path::Path) -> String {
+    format!(
+        "First start `estado -C {} wait` in the background again, then ask.",
+        crate::proc::shell_quote(&root.display().to_string())
+    )
+}
 
 pub const ALREADY_RUNNING: &str =
     "estado wait is already running for this session; leave it running and don't start another.";
@@ -76,14 +81,25 @@ fn wait_dir(store: &Store) -> std::path::PathBuf {
     store.root.join(crate::project::DIR).join("wait")
 }
 
-/// The registered waiter of this agent process, if it is still running.
+/// What a registration file says: the waiter's pid and its process start time.
+fn parse_registration(text: &str) -> Option<(u32, String)> {
+    let mut f = text.split_whitespace();
+    let pid = crate::proc::valid_pid(f.next()?.parse::<u64>().ok()?)?;
+    let start = f.next()?.to_string();
+    f.next().is_none().then_some((pid, start))
+}
+
+/// The pid in a registration, only if it is still that very `estado` process:
+/// alive, same start time, executable `estado`. Anything else is stale (a reused
+/// pid, garbage) and must never be signalled.
+fn live_pid(text: &str) -> Option<u32> {
+    let (pid, start) = parse_registration(text)?;
+    let (now_start, comm) = crate::proc::identity(pid)?;
+    (pid != std::process::id() && now_start == start && comm == "estado").then_some(pid)
+}
+
 fn live_waiter(dir: &std::path::Path, agent: u32) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(dir.join(agent.to_string()))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (pid != std::process::id() && crate::proc::alive(pid)).then_some(pid)
+    live_pid(&std::fs::read_to_string(dir.join(agent.to_string())).ok()?)
 }
 
 /// Stop the waiter registered for `agent` (the session-start hook does this
@@ -102,7 +118,9 @@ struct Registration(std::path::PathBuf);
 impl Drop for Registration {
     fn drop(&mut self) {
         let mine = std::fs::read_to_string(&self.0)
-            .is_ok_and(|t| t.trim() == std::process::id().to_string());
+            .ok()
+            .and_then(|t| parse_registration(&t))
+            .is_some_and(|(pid, _)| pid == std::process::id());
         if mine {
             let _ = std::fs::remove_file(&self.0);
         }
@@ -121,28 +139,49 @@ fn register(store: &Store, agent: u32) -> Registered {
         // Read-only project: serve without a registration rather than not at all.
         return Registered::Mine(None);
     }
-    for _ in 0..2 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = write!(f, "{}", std::process::id());
-                return Registered::Mine(Some(Registration(path)));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if live_waiter(&dir, agent).is_some() {
-                    return Registered::Taken;
-                }
-                // Stale (dead pid) or unreadable: replace it.
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(_) => return Registered::Mine(None),
-        }
+    let me = std::process::id();
+    let Some((start, _)) = crate::proc::identity(me) else {
+        return Registered::Mine(None);
+    };
+    // Written whole under a temp name, then linked: the final name never holds
+    // a partial file, and linking fails if someone registered first.
+    let tmp = dir.join(format!(".tmp-{me}"));
+    if std::fs::write(&tmp, format!("{me} {start}")).is_err() {
+        return Registered::Mine(None);
     }
-    Registered::Taken
+    let result = (|| {
+        for _ in 0..3 {
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => return Registered::Mine(Some(Registration(path.clone()))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue; // vanished meanwhile: try again
+                    };
+                    if live_pid(&text).is_some() {
+                        return Registered::Taken;
+                    }
+                    // Stale: move it aside (atomic), so only one racer takes it. If what
+                    // we moved turns out to be a live registration (another racer won in
+                    // between), put it back and yield.
+                    let aside = dir.join(format!(".stale-{me}"));
+                    if std::fs::rename(&path, &aside).is_err() {
+                        continue;
+                    }
+                    let moved = std::fs::read_to_string(&aside).unwrap_or_default();
+                    if live_pid(&moved).is_some() {
+                        let _ = std::fs::hard_link(&aside, &path);
+                        let _ = std::fs::remove_file(&aside);
+                        return Registered::Taken;
+                    }
+                    let _ = std::fs::remove_file(&aside);
+                }
+                Err(_) => return Registered::Mine(None),
+            }
+        }
+        Registered::Taken
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// Block until a recall is delivered, the agent that started us is gone, or

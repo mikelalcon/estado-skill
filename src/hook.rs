@@ -126,7 +126,7 @@ pub fn prompt_json(agent: Agent, context: &str) -> String {
 fn wait_hint(root: &Path, source: Option<&str>) -> String {
     let mut h = format!(
         "Keep `estado -C {} wait` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
-        shell_quote(&root.display().to_string())
+        crate::proc::shell_quote(&root.display().to_string())
     );
     if source == Some("compact") {
         h.push_str(
@@ -134,17 +134,6 @@ fn wait_hint(root: &Path, source: Option<&str>) -> String {
         );
     }
     h
-}
-
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
 }
 
 /// Write this session's SESSION line (when new) and the delivery lines for

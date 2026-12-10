@@ -1,10 +1,18 @@
 //! Process facts for `estado wait`: who is my parent, is that process still there.
 //! Linux reads `/proc/<pid>/stat`; macOS asks the kernel through `proc_pidinfo`.
 
+/// A running process: its parent, start time and executable name.
+struct Info {
+    ppid: u32,
+    /// Start time as `seconds.microseconds` (Linux: clock ticks since boot).
+    start: String,
+    comm: String,
+}
+
 /// What the kernel says about a pid.
 enum Probe {
-    /// Running, with this parent.
-    Running(u32),
+    /// Running.
+    Running(Info),
     /// Exited but not yet reaped (as good as gone), or not there at all.
     Gone,
     /// The kernel would not say (another user's process, say).
@@ -23,9 +31,20 @@ fn probe(pid: u32) -> Probe {
         return Probe::Unknown;
     };
     let mut f = rest.split_whitespace();
-    match (f.next(), f.next().and_then(|p| p.parse().ok())) {
-        (Some("Z" | "X"), _) => Probe::Gone,
-        (Some(_), Some(ppid)) => Probe::Running(ppid),
+    let state = f.next();
+    let ppid = f.next().and_then(|p| p.parse().ok());
+    // Field 22 (starttime) is the 20th after the ")": state is the 1st.
+    let start = f.nth(17).map(String::from);
+    let comm = text
+        .find('(')
+        .zip(text.rfind(')'))
+        .and_then(|(a, b)| text.get(a + 1..b))
+        .map(String::from);
+    match (state, ppid, start, comm) {
+        (Some("Z" | "X"), ..) => Probe::Gone,
+        (Some(_), Some(ppid), Some(start), Some(comm)) => {
+            Probe::Running(Info { ppid, start, comm })
+        }
         _ => Probe::Unknown,
     }
 }
@@ -49,7 +68,17 @@ fn probe(pid: u32) -> Probe {
         return if b.pbi_status == libc::SZOMB {
             Probe::Gone
         } else {
-            Probe::Running(b.pbi_ppid)
+            let comm: Vec<u8> = b
+                .pbi_comm
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8)
+                .collect();
+            Probe::Running(Info {
+                ppid: b.pbi_ppid,
+                start: format!("{}.{:06}", b.pbi_start_tvsec, b.pbi_start_tvusec),
+                comm: String::from_utf8_lossy(&comm).into_owned(),
+            })
         };
     }
     // A zombie reports ESRCH here, like a pid that never existed.
@@ -67,7 +96,7 @@ fn probe(_pid: u32) -> Probe {
 /// The parent of `pid`, if the process is running.
 pub fn parent_of(pid: u32) -> Option<u32> {
     match probe(pid) {
-        Probe::Running(p) => Some(p),
+        Probe::Running(i) => Some(i.ppid),
         _ => None,
     }
 }
@@ -86,8 +115,26 @@ pub fn alive(pid: u32) -> bool {
     }
 }
 
-/// Ask `pid` to stop (SIGTERM). Best effort.
+/// A pid worth trusting when read from a file: not 0, 1 or anything `kill` would
+/// read as a process group (negative once cast).
+pub fn valid_pid(pid: u64) -> Option<u32> {
+    (pid > 1 && pid <= i32::MAX as u64).then_some(pid as u32)
+}
+
+/// `(start time, executable name)` of a running process.
+pub fn identity(pid: u32) -> Option<(String, String)> {
+    valid_pid(pid as u64)?;
+    match probe(pid) {
+        Probe::Running(i) => Some((i.start, i.comm)),
+        _ => None,
+    }
+}
+
+/// Ask `pid` to stop (SIGTERM). Best effort; refuses pids that are not plain processes.
 pub fn terminate(pid: u32) {
+    if valid_pid(pid as u64).is_none() {
+        return;
+    }
     // SAFETY: plain kill(2) on a pid read from our own registration file.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
@@ -105,4 +152,37 @@ pub fn parent() -> u32 {
 pub fn agent_pid() -> u32 {
     let parent = parent();
     parent_of(parent).filter(|g| *g > 1).unwrap_or(parent)
+}
+
+/// A path or word quoted for a shell command line, only when it needs it.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_process_ids_are_trusted() {
+        for bad in [0u64, 1, i32::MAX as u64 + 1, 99_999_999_999, u64::MAX] {
+            assert_eq!(valid_pid(bad), None, "{bad}");
+        }
+        assert_eq!(valid_pid(2), Some(2));
+        assert_eq!(valid_pid(i32::MAX as u64), Some(i32::MAX as u32));
+    }
+
+    #[test]
+    fn identity_names_this_process() {
+        let (start, comm) = identity(std::process::id()).unwrap();
+        assert!(!start.is_empty() && !comm.is_empty());
+        assert_eq!(identity(0), None);
+    }
 }

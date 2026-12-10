@@ -522,7 +522,7 @@ fn registered_waiter(root: &std::path::Path, agent: u32) -> u32 {
     loop {
         if let Some(p) = fs::read_to_string(&f)
             .ok()
-            .and_then(|t| t.trim().parse().ok())
+            .and_then(|t| t.split_whitespace().next()?.parse().ok())
         {
             return p;
         }
@@ -616,7 +616,10 @@ fn wait_prints_a_recalled_question_and_exits() {
     // The restart instruction is printed here, where the agent acts on it.
     assert_eq!(
         out,
-        format!("{Q1_LINE}\nFirst start `estado wait` in the background again, then ask.\n")
+        format!(
+            "{Q1_LINE}\nFirst start `estado -C {} wait` in the background again, then ask.\n",
+            root.display()
+        )
     );
     let delivered = log(&root)
         .iter()
@@ -700,6 +703,102 @@ fn a_stale_registration_is_replaced() {
     let mut w = spawn_wait(&root, &home);
     assert!(finished(&mut w, 1).is_none(), "the waiter must run");
     assert_eq!(registered_waiter(&root, test_agent_pid()), w.0.id());
+}
+
+/// A live process that is not estado, killed when dropped.
+struct Sleeper(std::process::Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write_registration(root: &std::path::Path, text: &str) {
+    let dir = root.join(".estado/wait");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(test_agent_pid().to_string()), text).unwrap();
+}
+
+#[test]
+fn a_registration_pointing_at_another_program_is_stale_and_never_signalled() {
+    let (_d, root, home) = wait_project();
+    let sleeper = Sleeper(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = sleeper.0.id();
+    // Same pid, and even the right start time: it is still not an estado process.
+    let (start, _) = estado::proc::identity(pid).unwrap();
+    write_registration(&root, &format!("{pid} {start}"));
+    clear_hook(&root, &home, "clear");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        estado::proc::alive(pid),
+        "the clear hook must not signal it"
+    );
+    // A new waiter replaces the stale registration and registers itself.
+    write_registration(&root, &format!("{pid} {start}"));
+    let mut w = spawn_wait(&root, &home);
+    assert!(finished(&mut w, 1).is_none(), "the waiter must run");
+    assert_eq!(registered_waiter(&root, test_agent_pid()), w.0.id());
+    assert!(estado::proc::alive(pid));
+}
+
+#[test]
+fn a_reused_pid_with_a_different_start_time_is_stale() {
+    let (_d, root, home) = wait_project();
+    let mut first = spawn_wait(&root, &home);
+    let pid = first.0.id();
+    registered_waiter(&root, test_agent_pid());
+    // The pid is a live estado, but the registration remembers another start time.
+    write_registration(&root, &format!("{pid} 1.000000"));
+    clear_hook(&root, &home, "clear");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(finished(&mut first, 1).is_none(), "it was not signalled");
+}
+
+#[test]
+fn registrations_with_unsafe_pids_are_stale_and_nothing_is_signalled() {
+    for text in [
+        "0",
+        "-1",
+        "99999999999",
+        "1 x",
+        "4294967295 1",
+        "",
+        "garbage",
+    ] {
+        let (_d, root, home) = wait_project();
+        write_registration(&root, text);
+        clear_hook(&root, &home, "clear");
+        write_registration(&root, text);
+        let mut w = spawn_wait(&root, &home);
+        assert!(
+            finished(&mut w, 1).is_none(),
+            "{text:?}: the waiter must run"
+        );
+        assert_eq!(
+            registered_waiter(&root, test_agent_pid()),
+            w.0.id(),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn two_waiters_started_together_leave_exactly_one_running() {
+    let (_d, root, home) = wait_project();
+    let mut a = spawn_wait(&root, &home);
+    let mut b = spawn_wait(&root, &home);
+    let (ra, rb) = (finished(&mut a, 3), finished(&mut b, 3));
+    assert!(
+        ra.is_some() ^ rb.is_some(),
+        "exactly one is refused: {ra:?} {rb:?}"
+    );
 }
 
 fn clear_hook(root: &std::path::Path, home: &std::path::Path, source: &str) {
