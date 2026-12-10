@@ -38,6 +38,24 @@ pub fn upstream(dir: &Path) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Paths listed by `status --porcelain=v1 -z`. A rename/copy entry (`R`/`C` in
+/// either column) is followed by one raw field holding the origin path; that
+/// field is skipped, whatever its length.
+fn status_paths(raw: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut fields = raw.split(|b| *b == 0);
+    while let Some(e) = fields.next() {
+        if e.len() < 3 {
+            continue;
+        }
+        if e[..2].contains(&b'R') || e[..2].contains(&b'C') {
+            fields.next();
+        }
+        out.push(&e[3..]);
+    }
+    out
+}
+
 /// One whitespace-free token `{short head|nohead}-{16 hex}`. The hex is a
 /// stable FNV-1a hash of the raw `status --porcelain=v1 -z --untracked-files=all`
 /// output plus, for every path it lists, the file's size and mtime (nanoseconds)
@@ -54,12 +72,7 @@ pub fn turn_fingerprint(dir: &Path) -> Option<String> {
     )?;
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"])?);
     let mut buf = status.clone();
-    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
-    while let Some(e) = entries.next() {
-        let (xy, path) = (&e[..2], &e[3..]);
-        if xy.contains(&b'R') || xy.contains(&b'C') {
-            entries.next(); // origin path of a rename/copy
-        }
+    for path in status_paths(&status) {
         let full = top.join(std::ffi::OsStr::from_bytes(path));
         buf.push(0);
         buf.extend_from_slice(path);
@@ -222,6 +235,33 @@ mod tests {
         let f1 = turn_fingerprint(d.path()).unwrap();
         fs::write(&n, "y").unwrap(); // same size
         set_mtime(&n, 1_000_000_000);
+        let f2 = turn_fingerprint(d.path()).unwrap();
+        assert_ne!(f1, f2);
+    }
+
+    #[test]
+    fn status_paths_handles_renames_and_short_origins() {
+        let p = |raw: &'static [u8]| status_paths(raw);
+        let (n, b) = (&b"n.txt"[..], &b"b.txt"[..]);
+        assert_eq!(p(b"R  n.txt\0a\0?? b.txt\0"), [n, b]);
+        assert_eq!(p(b"C  n.txt\0a\0 M b.txt\0"), [n, b]);
+        assert_eq!(p(b" M b.txt\0"), [b]);
+        assert_eq!(p(b""), Vec::<&[u8]>::new());
+    }
+
+    #[test]
+    fn fingerprint_sees_file_after_short_rename() {
+        if !have_git() {
+            return;
+        }
+        let d = repo();
+        assert!(g(d.path(), &["mv", "a", "n.txt"]));
+        let b = d.path().join("b.txt");
+        fs::write(&b, "x").unwrap();
+        set_mtime(&b, 1_000_000_000);
+        let f1 = turn_fingerprint(d.path()).unwrap();
+        fs::write(&b, "y").unwrap();
+        set_mtime(&b, 1_000_000_001);
         let f2 = turn_fingerprint(d.path()).unwrap();
         assert_ne!(f1, f2);
     }
