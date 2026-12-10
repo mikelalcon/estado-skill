@@ -1,0 +1,31 @@
+[package]
+name = "estado"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Record AI-agent progress as an append-only text log and view it in the terminal"
+
+[lib]
+name = "estado"
+path = "src/lib.rs"
+
+[[bin]]
+name = "estado"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+jiff = "1.1.1"
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+similar = "3.2.1"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"
+
+[lints.cargo]
+unused_dependencies = "allow"
