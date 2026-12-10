@@ -114,19 +114,27 @@ impl Plan {
         }
     }
 
-    /// The task, or `None` if it does not exist or was deleted.
+    /// Deleted, or a subtask of a deleted parent.
+    fn hidden(&self, t: &Task) -> bool {
+        t.deleted
+            || t.id
+                .parent()
+                .is_some_and(|p| self.tasks.get(&p).is_some_and(|p| p.deleted))
+    }
+
+    /// The task, or `None` if it does not exist or was deleted (with its parent).
     pub fn task(&self, id: TaskId) -> Option<&Task> {
-        self.tasks.get(&id).filter(|t| !t.deleted)
+        self.tasks.get(&id).filter(|t| !self.hidden(t))
     }
 
     pub fn visible_tasks(&self) -> Vec<&Task> {
-        self.tasks.values().filter(|t| !t.deleted).collect()
+        self.tasks.values().filter(|t| !self.hidden(t)).collect()
     }
 
     pub fn children(&self, parent: u32) -> Vec<&Task> {
         self.tasks
             .values()
-            .filter(|t| !t.deleted && t.id.task == parent && t.id.is_sub())
+            .filter(|t| !self.hidden(t) && t.id.task == parent && t.id.is_sub())
             .collect()
     }
 
@@ -165,20 +173,25 @@ impl Plan {
         }
     }
 
-    /// (done, total) over leaves, ignoring deleted and cancelled tasks.
+    /// (done, total) over leaves: subtasks that are not cancelled, and tasks with no such
+    /// subtasks. Deleted tasks and subtasks of a cancelled parent are ignored.
     pub fn counts(&self) -> (usize, usize) {
+        let cancelled = |t: &Task| t.status == Status::Cancelled;
         let mut done = 0;
         let mut total = 0;
         for t in self.visible_tasks() {
-            if t.status == Status::Cancelled {
+            if cancelled(t) {
                 continue;
             }
-            if !t.id.is_sub() && !self.children(t.id.task).is_empty() {
-                continue;
-            }
-            total += 1;
-            if t.status == Status::Done {
-                done += 1;
+            let is_leaf = match t.id.parent() {
+                Some(p) => !self.tasks.get(&p).is_some_and(cancelled),
+                None => self.children(t.id.task).into_iter().all(cancelled),
+            };
+            if is_leaf {
+                total += 1;
+                if t.status == Status::Done {
+                    done += 1;
+                }
             }
         }
         (done, total)
@@ -227,8 +240,8 @@ impl Board {
                 ..
             }
             | Event::Answer { q, .. }
-            | Event::Retire { q, .. } => (vec![*q], None),
-            Event::Ask { q, .. } => (vec![*q], None),
+            | Event::Retire { q, .. }
+            | Event::Ask { q, .. } => (vec![*q], None),
             Event::Decide { d, q, .. } => (q.iter().copied().collect(), Some(*d)),
             _ => (vec![], None),
         };
@@ -599,6 +612,72 @@ mod tests {
         let open = p.open_questions();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].task, Some(id("7")));
+    }
+
+    #[test]
+    fn delete_parent_hides_subtasks() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "a""#,
+            r#"NEW_SUBTASK 1.1 "b""#,
+            r#"NEW_TASK 2 "c""#,
+            "SUBTASK_DONE 1.1",
+            "DELETE_TASK 1",
+        ));
+        let p = b.current();
+        assert!(p.task(id("1.1")).is_none());
+        let ids: Vec<_> = p.visible_tasks().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![id("2")]);
+        assert!(p.children(1).is_empty());
+        assert_eq!(p.counts(), (0, 1));
+    }
+
+    #[test]
+    fn counts_treat_all_cancelled_parent_as_leaf() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "a""#,
+            r#"NEW_SUBTASK 1.1 "b""#,
+            r#"NEW_SUBTASK 1.2 "c""#,
+            "TASK_DONE 1",
+            r#"SUBTASK_CANCELLED 1.1 "no""#,
+            "DELETE_SUBTASK 1.2",
+        ));
+        assert_eq!(b.current().counts(), (1, 1));
+    }
+
+    #[test]
+    fn cancelled_parent_keeps_subtasks_visible_but_uncounted() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "a""#,
+            r#"NEW_SUBTASK 1.1 "b""#,
+            "SUBTASK_DONE 1.1",
+            r#"TASK_CANCELLED 1 "no""#,
+        ));
+        let p = b.current();
+        assert!(p.task(id("1.1")).is_some());
+        assert_eq!(p.visible_tasks().len(), 2);
+        assert_eq!(p.counts(), (0, 0));
+    }
+
+    #[test]
+    fn parent_pct_rounds() {
+        let mk = |done: usize| {
+            let mut l = vec![r#"NEW_TASK 1 "a""#.to_string()];
+            for n in 1..=3 {
+                l.push(format!(r#"NEW_SUBTASK 1.{n} "s""#));
+            }
+            for n in 1..=done {
+                l.push(format!("SUBTASK_DONE 1.{n}"));
+            }
+            let refs: Vec<&str> = l.iter().map(String::as_str).collect();
+            let text: Vec<String> = refs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| format!("2026-12-10T15:00:{i:02}+01:00 {x}"))
+                .collect();
+            board(&text.join("\n"))
+        };
+        assert_eq!(mk(1).current().pct(id("1")), Some(33));
+        assert_eq!(mk(2).current().pct(id("1")), Some(67));
     }
 
     #[test]
