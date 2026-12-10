@@ -431,6 +431,37 @@ fn follow_scroll(v: &ProjectView, area: Rect) -> Option<u16> {
     Some(new.min(max_body_scroll(p.body.len(), p.rows[2].height) as usize) as u16)
 }
 
+/// The key hints for the bottom row: the richest variant that fits `w`, else the plainest
+/// (cut). The last variant of each list is what the footer was before the `h` key, so `[q]`
+/// shows at every width where it did then.
+fn footer_text(past: bool, pending: bool, w: usize) -> String {
+    let (long, short) = if pending {
+        ("[h] show all", "[h] all")
+    } else {
+        ("[h] hide done", "[h] done")
+    };
+    let mut c: Vec<String> = if past {
+        vec![
+            format!("[enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
+            format!("[enter] open  [Esc] back  [t] timeline  {short}  [q] quit"),
+            "[enter] open  [Esc] back  [t] timeline  [q] quit".into(),
+        ]
+    } else {
+        vec![
+            format!("[enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"),
+            format!("[enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
+            format!("[enter] open  [t] timeline  [p] past plans  [a] all  {short}  [q] quit"),
+            format!("[enter] open  [t] timeline  [p] past  [a] all  {short}  [q] quit"),
+            "[enter] open  [t] timeline  [p] past plans  [a] all  [q] quit".into(),
+            "[enter] open  [t] timeline  [p] past  [a] all  [q] quit".into(),
+        ]
+    };
+    // Widest first; stable, so equal widths keep the order above.
+    c.sort_by_key(|t| std::cmp::Reverse(t.width()));
+    let last = c.last().cloned().unwrap_or_default();
+    fit(c.iter().find(|t| t.width() <= w).unwrap_or(&last), w)
+}
+
 pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -478,28 +509,9 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     if let Some(r) = resume {
         f.render_widget(Paragraph::new(r), rows[3]);
     }
-    let h_key = if v.pending_only {
-        "[h] show all"
-    } else {
-        "[h] hide done"
-    };
-    let footer = if let Some(n) = v.notice {
-        fit(n, w)
-    } else if is_past(v) {
-        fit(
-            &format!("[enter] open  [Esc] back  [t] timeline  {h_key}  [q] quit"),
-            w,
-        )
-    } else if w >= 78 {
-        fit(
-            &format!("[enter] open  [t] timeline  [p] past plans  [a] all  {h_key}  [q] quit"),
-            w,
-        )
-    } else {
-        fit(
-            &format!("[enter] open  [t] timeline  [p] past  [a] all  {h_key}  [q] quit"),
-            w,
-        )
+    let footer = match v.notice {
+        Some(n) => fit(n, w),
+        None => footer_text(is_past(v), v.pending_only, w),
     };
     f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
 }
@@ -2229,10 +2241,9 @@ pub(crate) mod tests {
     fn selection_on_a_task_that_gets_hidden_moves_to_a_visible_one() {
         let (_d, mut app) = app_with(PEND_LOG);
         app.select(Target::Task(TaskId::top(8)));
-        app.sel_index = 7;
         press(&mut app, KeyCode::Char('h'));
-        let ts = targets(&app.project_view().unwrap(), app.area);
-        assert!(ts.contains(&app.selected.unwrap()), "{:?}", app.selected);
+        // Task 8 was the last row; the nearest visible target is the last one left.
+        assert_eq!(app.selected, Some(task(6)));
     }
 
     #[test]
@@ -2262,13 +2273,49 @@ pub(crate) mod tests {
 
     #[test]
     fn past_plan_footer_and_filter() {
-        let (_d, mut app) = app_with(TWO_PLANS);
+        let log = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"olddone\"\n\
+2026-12-10T15:00:10+00:00 TASK_DONE 1 \"ok\"\n\
+2026-12-10T15:00:20+00:00 NEW_TASK 2 \"oldopen\"\n\
+2026-12-10T15:01:00+00:00 CLEAN_TASKS \"fresh\"\n\
+2026-12-10T15:03:00+00:00 NEW_TASK 1 \"newtask\"\n";
+        let (_d, mut app) = app_with(log);
         press(&mut app, KeyCode::Char('p'));
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.screen, Screen::PastPlan(_)));
         assert!(has(&app, "[h] hide done"));
+        assert!(has(&app, "olddone") && has(&app, "oldopen"));
         press(&mut app, KeyCode::Char('h'));
         assert!(has(&app, "[h] show all"));
+        assert!(!has(&app, "olddone"), "{:#?}", screen_lines(&app));
+        assert!(has(&app, "oldopen"));
+        assert!(has(&app, "TASKS  (pending only · 1 hidden)"));
+    }
+
+    #[test]
+    fn footer_never_loses_quit_where_it_fitted_before() {
+        let old_long = "[enter] open  [t] timeline  [p] past plans  [a] all  [q] quit";
+        let old_short = "[enter] open  [t] timeline  [p] past  [a] all  [q] quit";
+        let old_past = "[enter] open  [Esc] back  [t] timeline  [q] quit";
+        for pending in [false, true] {
+            for w in 40..=120usize {
+                let f = footer_text(false, pending, w);
+                assert!(f.width() <= w, "{w}: {f}");
+                let old = if w >= 62 { old_long } else { old_short };
+                if old.width() <= w {
+                    assert!(f.ends_with("[q] quit"), "{w} pending={pending}: {f}");
+                    assert!(f.contains("[h]") || w < 65, "{w}: {f}");
+                }
+                let p = footer_text(true, pending, w);
+                assert!(p.width() <= w, "{w}: {p}");
+                if old_past.width() <= w {
+                    assert!(p.ends_with("[q] quit"), "{w} pending={pending}: {p}");
+                }
+            }
+        }
+        // Wide windows show the full hint.
+        assert!(footer_text(false, false, 80).contains("[h] hide done"));
+        assert!(footer_text(false, true, 80).contains("[h] show all"));
     }
 }
