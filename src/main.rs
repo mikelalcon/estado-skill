@@ -1,7 +1,9 @@
 use clap::Parser;
 use estado::cli::{Cli, Cmd};
 use estado::store::{CmdError, Store};
-use estado::{clock, commands, git, hook, import, project, registry, status};
+use estado::tui::project::Start;
+use estado::{clock, commands, git, hook, import, project, registry, status, tui};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -33,7 +35,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
         }
-        None => return Err(CmdError::Usage("viewer is not implemented yet".into())),
+        None => return viewer(cli, &cwd),
         Some(c) => c,
     };
     let home = registry::home();
@@ -42,18 +44,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         CmdError::Usage("no estado project here — run `estado init` first".into())
     })?;
     if let Cmd::Status { full } = cmd {
-        let store = Store::new(root.clone());
-        let opts = status::StatusOpts {
-            full: *full,
-            now: clock::now().timestamp(),
-            home: home.clone(),
-            git_repo: git::is_repo(&root),
-        };
-        print!(
-            "{}",
-            status::render(&store.board()?, &project::name(&root), &opts)
-        );
-        return Ok(());
+        return print_status(&root, *full, home);
     }
     if let Cmd::Import { file, note } = cmd {
         let text = std::fs::read_to_string(file)
@@ -72,6 +63,36 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         eprintln!("warning: {w}");
     }
     Ok(())
+}
+
+fn print_status(root: &Path, full: bool, home: Option<PathBuf>) -> Result<(), CmdError> {
+    let opts = status::StatusOpts {
+        full,
+        now: clock::now().timestamp(),
+        home,
+        git_repo: git::is_repo(root),
+    };
+    let board = Store::new(root.to_path_buf()).board()?;
+    print!("{}", status::render(&board, &project::name(root), &opts));
+    Ok(())
+}
+
+/// No verb: the viewer on a terminal, `estado status` otherwise.
+fn viewer(cli: &Cli, cwd: &Path) -> Result<(), CmdError> {
+    let home = registry::home();
+    let start = cli.project.clone().unwrap_or_else(|| cwd.to_path_buf());
+    let root = project::find_root(&start, home.as_deref());
+    if !std::io::stdout().is_terminal() {
+        let root = root.ok_or_else(|| {
+            CmdError::Usage("no estado project here — run `estado init` first".into())
+        })?;
+        return print_status(&root, false, home);
+    }
+    let start = match root {
+        Some(r) => Start::Project(r),
+        None => Start::All,
+    };
+    tui::project::run(start).map_err(|e| CmdError::Io(format!("viewer: {e}")))
 }
 
 fn init(target: &Path) -> Result<(), CmdError> {

@@ -367,8 +367,22 @@ fn init_refuses_home_and_stubs_exit_2() {
             .code(2)
             .stderr(predicates::str::contains("not implemented yet"));
     }
+    // No verb, no terminal, no project: the same usage error as `status`.
     estado(&home, &home)
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("not implemented yet"));
+        .stderr(predicates::str::contains("no estado project"));
+}
+
+#[test]
+fn no_tty_prints_status() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = base.join("voxel");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    common::ok(&root, &home, &["init"]);
+    let out = common::ok(&root, &home, &[]);
+    assert!(out.starts_with("estado · "), "{out}");
 }
