@@ -122,6 +122,7 @@ mod tests {
             home: None,
             selected: None,
             notice: None,
+            pending_only: false,
         };
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
         let l = lines_of(t.backend().buffer());

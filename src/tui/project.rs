@@ -89,6 +89,8 @@ pub struct ProjectView<'a> {
     pub selected: Option<Target>,
     /// One line shown in place of the footer.
     pub notice: Option<&'a str>,
+    /// Hide done and cancelled tasks (and parents that have nothing pending below them).
+    pub pending_only: bool,
 }
 
 /// Delivery markers per visible task. A false answer from git is not remembered across
@@ -264,7 +266,29 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
     };
     let mut out = Vec::new();
     out.push(BodyLine::plain(Line::styled("TASKS", HEAD)));
-    let tasks = plan.visible_tasks();
+    let all = plan.visible_tasks();
+    let tasks: Vec<&Task> = if v.pending_only {
+        let open = |t: &Task| !matches!(t.status, Status::Done | Status::Cancelled);
+        all.iter()
+            .copied()
+            .filter(|t| {
+                open(t) || (!t.id.is_sub() && plan.children(t.id.task).into_iter().any(&open))
+            })
+            .collect()
+    } else {
+        all.clone()
+    };
+    let hidden = all.len() - tasks.len();
+    if v.pending_only {
+        out[0] = BodyLine::plain(Line::styled(
+            if hidden > 0 {
+                format!("TASKS  (pending only · {hidden} hidden)")
+            } else {
+                "TASKS  (pending only)".to_string()
+            },
+            HEAD,
+        ));
+    }
     let top_w = id_width(tasks.iter().copied().filter(|t| !t.id.is_sub()));
     let sub_w = id_width(tasks.iter().copied().filter(|t| t.id.is_sub()));
     for t in tasks {
@@ -454,17 +478,28 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     if let Some(r) = resume {
         f.render_widget(Paragraph::new(r), rows[3]);
     }
+    let h_key = if v.pending_only {
+        "[h] show all"
+    } else {
+        "[h] hide done"
+    };
     let footer = if let Some(n) = v.notice {
         fit(n, w)
     } else if is_past(v) {
-        fit("[enter] open  [Esc] back  [t] timeline  [q] quit", w)
-    } else if w >= 62 {
         fit(
-            "[enter] open  [t] timeline  [p] past plans  [a] all  [q] quit",
+            &format!("[enter] open  [Esc] back  [t] timeline  {h_key}  [q] quit"),
+            w,
+        )
+    } else if w >= 78 {
+        fit(
+            &format!("[enter] open  [t] timeline  [p] past plans  [a] all  {h_key}  [q] quit"),
             w,
         )
     } else {
-        fit("[enter] open  [t] timeline  [p] past  [a] all  [q] quit", w)
+        fit(
+            &format!("[enter] open  [t] timeline  [p] past  [a] all  {h_key}  [q] quit"),
+            w,
+        )
     };
     f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
 }
@@ -508,6 +543,8 @@ struct App {
     /// What the left button went down on: a click activates on release over the
     /// same line, so a drag (text selection) never sends a recall.
     pressed: Option<Target>,
+    /// Show only pending and failed tasks. Lives as long as the viewer, not saved.
+    pending_only: bool,
 }
 
 impl App {
@@ -540,6 +577,7 @@ impl App {
             from_all: false,
             notice: None,
             card_from: None,
+            pending_only: false,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -697,6 +735,7 @@ impl App {
             home: registry::home(),
             selected: self.selected,
             notice: self.notice.as_deref(),
+            pending_only: self.pending_only,
         }
     }
 
@@ -1007,6 +1046,13 @@ impl App {
                 self.cursor = self.last_plan();
             }
             KeyCode::Char('a') => self.enter_all(),
+            KeyCode::Char('h') if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
+                self.pending_only = !self.pending_only;
+                self.reconcile_selection();
+                if let Some(v) = self.project_view() {
+                    self.scroll = self.scroll.min(max_scroll(&v, area));
+                }
+            }
             _ => {}
         }
         false
@@ -1166,6 +1212,7 @@ pub(crate) mod tests {
             home: None,
             selected: None,
             notice: None,
+            pending_only: false,
         };
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
@@ -1294,6 +1341,7 @@ pub(crate) mod tests {
             home: None,
             selected: None,
             notice: None,
+            pending_only: false,
         };
         let max = max_scroll(&v, Rect::new(0, 0, 60, 14));
         assert!(max > 0);
@@ -1453,7 +1501,7 @@ pub(crate) mod tests {
         assert!(!l.iter().any(|s| s.contains("❓ OPEN QUESTIONS")), "{l:#?}");
         let f = l.last().unwrap();
         assert!(
-            f.contains("[Esc] back  [t] timeline  [q] quit") && !f.contains("[a]"),
+            f.contains("[Esc] back  [t] timeline  [h] hide done  [q] quit") && !f.contains("[a]"),
             "{f}"
         );
     }
@@ -2098,5 +2146,129 @@ pub(crate) mod tests {
             },
             Rect::new(0, 0, 0, 0),
         );
+    }
+
+    const PEND_LOG: &str = "# estado log v1\n\
+2026-01-01T10:00:00+00:00 NEW_TASK 1 \"donep\"\n\
+2026-01-01T10:00:01+00:00 NEW_SUBTASK 1.1 \"donesub\"\n\
+2026-01-01T10:00:02+00:00 SUBTASK_DONE 1.1 \"ok\"\n\
+2026-01-01T10:00:03+00:00 TASK_DONE 1 \"ok\"\n\
+2026-01-01T10:00:04+00:00 NEW_TASK 2 \"mixedp\"\n\
+2026-01-01T10:00:05+00:00 NEW_SUBTASK 2.1 \"pendsub\"\n\
+2026-01-01T10:00:06+00:00 NEW_SUBTASK 2.2 \"donesub2\"\n\
+2026-01-01T10:00:07+00:00 SUBTASK_DONE 2.2 \"ok\"\n\
+2026-01-01T10:00:08+00:00 TASK_DONE 2 \"ok\"\n\
+2026-01-01T10:00:09+00:00 NEW_TASK 3 \"failedt\"\n\
+2026-01-01T10:00:10+00:00 TASK_FAILED 3 \"boom\"\n\
+2026-01-01T10:00:11+00:00 NEW_TASK 4 \"stalledt\"\n\
+2026-01-01T10:00:12+00:00 TASK_STALLED 4 \"stuck\"\n\
+2026-01-01T10:00:13+00:00 NEW_TASK 5 \"busyt\"\n\
+2026-01-01T10:00:14+00:00 TASK_PROGRESS 5 30% \"half\"\n\
+2026-01-01T10:00:15+00:00 NEW_TASK 6 \"definedt\"\n\
+2026-01-01T10:00:16+00:00 NEW_TASK 7 \"cancelledt\"\n\
+2026-01-01T10:00:17+00:00 TASK_CANCELLED 7 \"no\"\n\
+2026-01-01T10:00:18+00:00 NEW_TASK 8 \"donet\"\n\
+2026-01-01T10:00:19+00:00 TASK_DONE 8 \"ok\"\n";
+
+    fn has(app: &App, needle: &str) -> bool {
+        screen_lines(app).iter().any(|s| s.contains(needle))
+    }
+
+    #[test]
+    fn h_shows_only_pending_and_failed_and_toggles_back() {
+        let (_d, mut app) = app_with(PEND_LOG);
+        let all = screen_lines(&app);
+        assert!(all.iter().any(|s| s == "TASKS" || s.trim_end() == "TASKS"));
+        for n in [
+            "donep",
+            "donesub",
+            "mixedp",
+            "donesub2",
+            "donet",
+            "cancelledt",
+        ] {
+            assert!(has(&app, n), "{n}");
+        }
+        press(&mut app, KeyCode::Char('h'));
+        let l = screen_lines(&app);
+        for n in [
+            "mixedp", "pendsub", "failedt", "stalledt", "busyt", "definedt",
+        ] {
+            assert!(has(&app, n), "{n} in {l:#?}");
+        }
+        for n in ["donep", "donesub", "donesub2", "donet", "cancelledt"] {
+            assert!(!has(&app, n), "{n} in {l:#?}");
+        }
+        assert!(has(&app, "TASKS  (pending only · 5 hidden)"), "{l:#?}");
+        // the overall count and the footer are unchanged / switched
+        assert!(l[0].contains("/"), "{l:#?}");
+        assert!(l.last().unwrap().contains("[h] show all"), "{l:#?}");
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(screen_lines(&app), all);
+        assert!(all.last().unwrap().contains("[h] hide done"), "{all:#?}");
+    }
+
+    #[test]
+    fn pending_mode_keeps_the_overall_count() {
+        let (_d, mut app) = app_with(PEND_LOG);
+        let before = screen_lines(&app)[0].clone();
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(screen_lines(&app)[0], before);
+    }
+
+    #[test]
+    fn narrow_footer_still_has_the_h_key() {
+        let (_d, app) = app_with(PEND_LOG);
+        let mut t = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(l.last().unwrap().contains("[h] hide done"), "{l:#?}");
+    }
+
+    #[test]
+    fn selection_on_a_task_that_gets_hidden_moves_to_a_visible_one() {
+        let (_d, mut app) = app_with(PEND_LOG);
+        app.select(Target::Task(TaskId::top(8)));
+        app.sel_index = 7;
+        press(&mut app, KeyCode::Char('h'));
+        let ts = targets(&app.project_view().unwrap(), app.area);
+        assert!(ts.contains(&app.selected.unwrap()), "{:?}", app.selected);
+    }
+
+    #[test]
+    fn click_in_pending_mode_hits_the_filtered_row() {
+        let (_d, mut app) = app_with(PEND_LOG);
+        press(&mut app, KeyCode::Char('h'));
+        let y = row_of(&app, "failedt");
+        click(&mut app, 6, y);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(3)));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
+        assert!(app.pending_only);
+        assert!(!has(&app, "donet"));
+    }
+
+    #[test]
+    fn mode_survives_timeline_and_back() {
+        let (_d, mut app) = app_with(PEND_LOG);
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Char('h'));
+        assert!(app.pending_only, "h does nothing on the timeline");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending_only);
+        assert!(!has(&app, "donet"));
+    }
+
+    #[test]
+    fn past_plan_footer_and_filter() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::PastPlan(_)));
+        assert!(has(&app, "[h] hide done"));
+        press(&mut app, KeyCode::Char('h'));
+        assert!(has(&app, "[h] show all"));
     }
 }

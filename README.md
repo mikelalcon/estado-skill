@@ -125,6 +125,7 @@ registered projects.
 | `t` | timeline |
 | `p` | past plans |
 | `a` | all projects |
+| `h` | show only pending and failed tasks / show all (not remembered between runs) |
 | `f` | forget a missing project (on the all-projects screen) |
 | `q`, Ctrl-C | quit |
 
