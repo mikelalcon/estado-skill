@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::all::{self, ProjectSummary};
 use super::glyphs::{self, ago, fit};
 use super::{plans, timeline};
 use crate::event::Stall;
@@ -23,6 +24,7 @@ use crate::{clock, git, project, registry, status};
 
 const POLL: Duration = Duration::from_millis(500);
 const DELIVERY_EVERY: Duration = Duration::from_secs(10);
+const ALL_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub struct Delivery {
@@ -37,6 +39,7 @@ enum Screen {
     Timeline(usize),
     Plans,
     PastPlan(usize),
+    All,
 }
 
 pub enum Start {
@@ -147,6 +150,10 @@ fn is_past(v: &ProjectView) -> bool {
 }
 
 /// True when the log should be re-read: at least `POLL` since the last check.
+fn all_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= ALL_EVERY
+}
+
 fn poll_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= POLL
 }
@@ -317,16 +324,6 @@ fn log_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
-fn render_all_placeholder(f: &mut Frame) {
-    let a = f.area();
-    let text = vec![
-        Line::styled("estado · all projects", HEAD),
-        Line::raw("The all projects screen comes in Task 11."),
-        Line::styled("[q] quit", DIM),
-    ];
-    f.render_widget(Paragraph::new(text), a);
-}
-
 struct App {
     root: Option<PathBuf>,
     name: String,
@@ -341,10 +338,19 @@ struct App {
     last_poll: Instant,
     screen: Screen,
     selected: usize,
+    home: Option<PathBuf>,
+    rows: Vec<ProjectSummary>,
+    last_all: Instant,
+    /// The open project came from the all projects screen, so Esc goes back there.
+    from_all: bool,
 }
 
 impl App {
     fn new(start: Start) -> std::io::Result<App> {
+        App::new_with(start, registry::home())
+    }
+
+    fn new_with(start: Start, home: Option<PathBuf>) -> std::io::Result<App> {
         let mut app = App {
             root: None,
             name: String::new(),
@@ -359,20 +365,89 @@ impl App {
             last_poll: Instant::now(),
             screen: Screen::Project,
             selected: 0,
+            home,
+            rows: Vec::new(),
+            last_all: Instant::now(),
+            from_all: false,
         };
-        if let Start::Project(root) = start {
-            app.name = project::name(&root);
-            app.git_repo = git::is_repo(&root);
-            let store = Store::new(root.clone());
-            app.board = store
-                .board()
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            app.stamp = log_stamp(&store.log_path());
-            app.root = Some(root);
-            app.store = Some(store);
-            app.refresh_delivery();
+        match start {
+            Start::Project(root) => app.load_project(root)?,
+            Start::All => app.enter_all(),
         }
         Ok(app)
+    }
+
+    fn load_project(&mut self, root: PathBuf) -> std::io::Result<()> {
+        let store = Store::new(root.clone());
+        let board = store
+            .board()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.name = project::name(&root);
+        self.git_repo = git::is_repo(&root);
+        self.board = board;
+        self.stamp = log_stamp(&store.log_path());
+        self.delivery.clear();
+        self.cache.clear();
+        self.root = Some(root);
+        self.store = Some(store);
+        self.refresh_delivery();
+        self.go(Screen::Project);
+        Ok(())
+    }
+
+    fn enter_all(&mut self) {
+        self.selected = 0;
+        self.refresh_rows();
+        self.go(Screen::All);
+    }
+
+    /// Re-summarize every registered project, keeping the selection on the same project.
+    fn refresh_rows(&mut self) {
+        let keep = self.rows.get(self.selected).map(|r| r.root.clone());
+        let mut rows: Vec<ProjectSummary> = self
+            .home
+            .as_deref()
+            .map(registry::list)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| all::summarize(r))
+            .collect();
+        all::sort(&mut rows);
+        if let Some(i) = keep.and_then(|k| rows.iter().position(|r| r.root == k)) {
+            self.selected = i;
+        }
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.rows = rows;
+        self.last_all = Instant::now();
+    }
+
+    fn key_all(&mut self, k: KeyEvent) -> bool {
+        match k.code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(r) = self.rows.get(self.selected).filter(|r| !r.missing) {
+                    let root = r.root.clone();
+                    if self.load_project(root).is_ok() {
+                        self.from_all = true;
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                if let (Some(r), Some(home)) = (self.rows.get(self.selected), &self.home)
+                    && r.missing
+                {
+                    let _ = registry::forget(home, &r.root);
+                    self.refresh_rows();
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     fn refresh_delivery(&mut self) {
@@ -388,6 +463,13 @@ impl App {
 
     /// Reload when the log's (len, mtime) changed. True when the screen needs a redraw.
     fn poll_log(&mut self) -> bool {
+        if self.screen == Screen::All {
+            if all_due(self.last_all, Instant::now()) {
+                self.refresh_rows();
+                return true;
+            }
+            return false;
+        }
         let Some(store) = &self.store else {
             return false;
         };
@@ -426,12 +508,11 @@ impl App {
     }
 
     fn draw(&self, f: &mut Frame) {
-        if self.store.is_none() {
-            render_all_placeholder(f);
-            return;
-        }
         let area = f.area();
         match self.screen {
+            Screen::All => {
+                all::render_all(f, area, &self.rows, self.selected, clock::now().timestamp())
+            }
             Screen::Project => render_project(f, area, &self.view(self.last_plan())),
             Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
             Screen::Timeline(i) => {
@@ -453,9 +534,8 @@ impl App {
         if k.kind != KeyEventKind::Press {
             return false;
         }
-        if self.store.is_none() {
-            return matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
-                || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
+        if self.screen == Screen::All {
+            return self.key_all(k);
         }
         let max = match self.screen {
             Screen::Project => max_scroll(&self.view(self.last_plan()), area),
@@ -465,7 +545,7 @@ impl App {
                 .plans
                 .get(i)
                 .map_or(0, |p| timeline::max_scroll(p, area)),
-            Screen::Plans => 0,
+            Screen::Plans | Screen::All => 0,
         };
         let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
         let up = matches!(k.code, KeyCode::Char('k') | KeyCode::Up);
@@ -473,7 +553,8 @@ impl App {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Esc => match self.screen {
-                Screen::Project => return true,
+                Screen::Project if self.from_all => self.enter_all(),
+                Screen::Project | Screen::All => {}
                 Screen::PastPlan(_) => self.go(Screen::Plans),
                 Screen::Timeline(i) if i < self.last_plan() => self.go(Screen::PastPlan(i)),
                 _ => self.go(Screen::Project),
@@ -508,7 +589,7 @@ impl App {
                 self.selected = self.last_plan();
                 self.go(Screen::Plans);
             }
-            // The all projects screen arrives in Task 11.
+            KeyCode::Char('a') => self.enter_all(),
             _ => {}
         }
         false
@@ -555,7 +636,7 @@ pub fn run(start: Start) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::format::parse_all;
     use crate::replay::replay;
@@ -566,7 +647,7 @@ mod tests {
 
     const LOG: &str = include_str!("../../tests/fixtures/viewer.log");
 
-    fn lines(buf: &Buffer) -> Vec<String> {
+    pub(crate) fn lines(buf: &Buffer) -> Vec<String> {
         let a = buf.area;
         (0..a.height)
             .map(|y| {
@@ -791,7 +872,12 @@ mod tests {
         assert!(l.iter().any(|s| s.contains("plan 2 timeline")), "{l:#?}");
         assert!(!press(&mut app, KeyCode::Esc));
         assert_eq!(app.screen, Screen::Project);
-        assert!(press(&mut app, KeyCode::Esc), "Esc on the project quits");
+        assert!(
+            !press(&mut app, KeyCode::Esc),
+            "Esc on the top screen does nothing"
+        );
+        assert_eq!(app.screen, Screen::Project);
+        assert!(press(&mut app, KeyCode::Char('q')), "only q quits");
     }
 
     #[test]
@@ -842,6 +928,78 @@ mod tests {
             f.contains("[Esc] back  [t] timeline  [q] quit") && !f.contains("[a]"),
             "{f}"
         );
+    }
+
+    fn all_app() -> (tempfile::TempDir, tempfile::TempDir, App, Vec<PathBuf>) {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let roots = super::super::all::tests::fixtures(work.path());
+        for r in &roots {
+            registry::add(home.path(), r).unwrap();
+        }
+        let app = App::new_with(Start::All, Some(home.path().to_path_buf())).unwrap();
+        (home, work, app, roots)
+    }
+
+    #[test]
+    fn forget_removes_missing_project() {
+        let (home, _w, mut app, roots) = all_app();
+        assert_eq!(app.screen, Screen::All);
+        assert_eq!(app.rows.len(), 4);
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(
+            registry::list(home.path()).len(),
+            4,
+            "f on a live row does nothing"
+        );
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert!(app.rows[app.selected].missing);
+        press(&mut app, KeyCode::Char('f'));
+        let left = registry::list(home.path());
+        assert_eq!(left.len(), 3);
+        assert!(!left.contains(&roots[0]), "D is forgotten");
+        assert_eq!(app.rows.len(), 3);
+        assert!(app.selected < 3);
+    }
+
+    #[test]
+    fn all_screen_esc_enter_and_a() {
+        let (_h, _w, mut app, _r) = all_app();
+        assert!(!press(&mut app, KeyCode::Esc), "Esc on All does nothing");
+        assert_eq!(app.screen, Screen::All);
+        let l = screen_lines(&app);
+        assert!(l[1].contains("❓2") && l[1].contains('A'), "{l:#?}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Project);
+        assert_eq!(app.name, "A");
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert_eq!(app.screen, Screen::All, "Esc returns to All");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::All, "a missing project does not open");
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.screen, Screen::All);
+        assert!(press(&mut app, KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn a_from_a_project_opened_directly() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.screen, Screen::All);
+    }
+
+    #[test]
+    fn all_refresh_is_due_every_two_seconds() {
+        let t0 = Instant::now();
+        assert!(!all_due(t0, t0 + Duration::from_millis(1999)));
+        assert!(all_due(t0, t0 + Duration::from_secs(2)));
     }
 
     #[test]

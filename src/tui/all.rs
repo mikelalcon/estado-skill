@@ -1,0 +1,247 @@
+//! The all-projects screen: one row per registered project, open questions first.
+
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
+
+use super::glyphs::{ago, bar, fit};
+use crate::format::parse_all;
+use crate::replay::{Status, replay};
+
+const HEAD: Style = Style::new().add_modifier(Modifier::BOLD);
+const DIM: Style = Style::new().fg(Color::DarkGray);
+const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
+const NAME_MAX: usize = 24;
+
+#[derive(Clone, Debug)]
+pub struct ProjectSummary {
+    pub root: PathBuf,
+    pub name: String,
+    pub open_q: usize,
+    pub done: usize,
+    pub total: usize,
+    pub active: usize,
+    pub stalled: usize,
+    pub last: Option<jiff::Timestamp>,
+    pub missing: bool,
+}
+
+/// `missing` when `.estado/log` can't be read.
+pub fn summarize(root: &Path) -> ProjectSummary {
+    let mut s = ProjectSummary {
+        root: root.to_path_buf(),
+        name: crate::project::name(root),
+        open_q: 0,
+        done: 0,
+        total: 0,
+        active: 0,
+        stalled: 0,
+        last: None,
+        missing: true,
+    };
+    let path = root.join(crate::project::DIR).join("log");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return s;
+    };
+    let board = replay(&parse_all(&text));
+    let plan = board.current();
+    s.missing = false;
+    s.open_q = plan.open_questions().len();
+    (s.done, s.total) = plan.counts();
+    for t in plan.visible_tasks() {
+        match t.status {
+            Status::InProgress => s.active += 1,
+            Status::Stalled => s.stalled += 1,
+            _ => {}
+        }
+    }
+    s.last = board.last_at;
+    s
+}
+
+/// Open questions descending, then most recent activity, missing last.
+pub fn sort(rows: &mut [ProjectSummary]) {
+    rows.sort_by(|a, b| {
+        (a.missing, Reverse(a.open_q), Reverse(a.last)).cmp(&(
+            b.missing,
+            Reverse(b.open_q),
+            Reverse(b.last),
+        ))
+    });
+}
+
+fn pad(s: &str, width: usize) -> String {
+    format!("{s}{}", " ".repeat(width.saturating_sub(s.width())))
+}
+
+fn row_text(r: &ProjectSummary, name_w: usize, now: jiff::Timestamp) -> String {
+    let q = if r.open_q > 0 {
+        pad(&format!("❓{}", r.open_q), 4)
+    } else {
+        " ".repeat(4)
+    };
+    let name = pad(&fit(&r.name, NAME_MAX), name_w);
+    if r.missing {
+        return format!("{q}{name}  (missing — f to forget)");
+    }
+    let mut s = format!(
+        "{q}{name}  {} {}/{}",
+        bar(r.done, r.total, 10),
+        r.done,
+        r.total
+    );
+    let mut flags = Vec::new();
+    if r.active > 0 {
+        flags.push(format!("🔄{}", r.active));
+    }
+    if r.stalled > 0 {
+        flags.push(format!("⏳{}", r.stalled));
+    }
+    if !flags.is_empty() {
+        s.push_str(&format!("  {}", flags.join(" ")));
+    }
+    if let Some(t) = r.last {
+        s.push_str(&format!("  {}", ago(t, now)));
+    }
+    s
+}
+
+/// First visible row so the selection stays on screen.
+fn offset(selected: usize, height: usize) -> usize {
+    (selected + 1).saturating_sub(height.max(1))
+}
+
+pub fn render_all(
+    f: &mut Frame,
+    area: Rect,
+    rows: &[ProjectSummary],
+    selected: usize,
+    now: jiff::Timestamp,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    f.render_widget(
+        Paragraph::new(Line::styled(fit("estado · all projects", w), HEAD)),
+        parts[0],
+    );
+    let name_w = rows
+        .iter()
+        .map(|r| r.name.width().min(NAME_MAX))
+        .max()
+        .unwrap_or(0);
+    let h = parts[1].height as usize;
+    let lines: Vec<Line> = if rows.is_empty() {
+        vec![Line::styled(
+            fit("No projects yet — run `estado init` in a project.", w),
+            DIM,
+        )]
+    } else {
+        rows.iter()
+            .enumerate()
+            .skip(offset(selected, h))
+            .take(h)
+            .map(|(i, r)| {
+                let text = fit(&row_text(r, name_w, now), w);
+                if i == selected {
+                    Line::styled(pad(&text, w), SELECTED)
+                } else if r.missing {
+                    Line::styled(text, DIM)
+                } else {
+                    Line::raw(text)
+                }
+            })
+            .collect()
+    };
+    f.render_widget(Paragraph::new(lines), parts[1]);
+    let footer = "[Enter] open  [j/k] select  [f] forget missing  [q] quit";
+    f.render_widget(Paragraph::new(Line::styled(fit(footer, w), DIM)), parts[2]);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    pub fn project(parent: &Path, name: &str, log: Option<&str>) -> PathBuf {
+        let root = parent.join(name);
+        std::fs::create_dir_all(root.join(".estado")).unwrap();
+        if let Some(l) = log {
+            std::fs::write(root.join(".estado/log"), format!("# estado log v1\n{l}")).unwrap();
+        } else {
+            std::fs::remove_dir_all(root.join(".estado")).unwrap();
+        }
+        root
+    }
+
+    pub const A: &str = "2026-12-10T14:00:00+00:00 NEW_TASK 1 \"t\"\n\
+2026-12-10T14:30:00+00:00 TASK_STARTED 1\n\
+2026-12-10T14:40:00+00:00 OPEN_QUESTION Q1 1 \"one?\"\n\
+2026-12-10T15:00:00+00:00 OPEN_QUESTION Q2 1 \"two?\"\n";
+    pub const B: &str = "2026-12-10T15:10:00+00:00 NEW_TASK 1 \"t\"\n";
+    pub const C: &str = "2026-12-10T14:00:00+00:00 NEW_TASK 1 \"t\"\n";
+
+    pub fn fixtures(parent: &Path) -> Vec<PathBuf> {
+        vec![
+            project(parent, "D", None),
+            project(parent, "C", Some(C)),
+            project(parent, "B", Some(B)),
+            project(parent, "A", Some(A)),
+        ]
+    }
+
+    fn sorted(parent: &Path) -> Vec<ProjectSummary> {
+        let mut rows: Vec<_> = fixtures(parent).iter().map(|r| summarize(r)).collect();
+        sort(&mut rows);
+        rows
+    }
+
+    #[test]
+    fn summarize_and_sort() {
+        let d = tempfile::tempdir().unwrap();
+        let rows = sorted(d.path());
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        assert_eq!(rows[0].open_q, 2);
+        assert_eq!((rows[0].active, rows[0].stalled), (1, 0));
+        assert!(rows[3].missing && !rows[0].missing);
+    }
+
+    #[test]
+    fn all_row_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let rows = sorted(d.path());
+        let now: jiff::Timestamp = "2026-12-10T15:30:00Z".parse().unwrap();
+        let mut t = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        t.draw(|f| render_all(f, f.area(), &rows, 0, now)).unwrap();
+        let l = super::super::project::tests::lines(t.backend().buffer());
+        let a = l.iter().find(|s| s.contains("❓2")).expect("A row");
+        assert!(
+            a.contains('A') && a.contains("🔄1") && a.contains("ago"),
+            "{a}"
+        );
+        assert!(!a.contains('⏳'), "zero counts are omitted: {a}");
+        let d_row = l.iter().find(|s| s.contains("(missing")).expect("D row");
+        assert!(
+            d_row.contains('D') && d_row.contains("f to forget"),
+            "{d_row}"
+        );
+        let ia = l.iter().position(|s| s.contains("❓2")).unwrap();
+        let id = l.iter().position(|s| s.contains("(missing")).unwrap();
+        assert!(ia < id);
+    }
+}

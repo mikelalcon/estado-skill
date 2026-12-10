@@ -30,7 +30,8 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target);
         }
-        Some(c @ (Cmd::All | Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
+        Some(Cmd::All) => return all(),
+        Some(c @ (Cmd::Hook { .. } | Cmd::Install(_) | Cmd::Uninstall(_))) => {
             let verb = format!("{c:?}");
             let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
             return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
@@ -93,6 +94,16 @@ fn viewer(cli: &Cli, cwd: &Path) -> Result<(), CmdError> {
         None => Start::All,
     };
     tui::project::run(start).map_err(|e| CmdError::Io(format!("viewer: {e}")))
+}
+
+/// `estado all`: the all projects screen. Needs a terminal.
+fn all() -> Result<(), CmdError> {
+    if !std::io::stdout().is_terminal() {
+        return Err(CmdError::Usage(
+            "estado all needs a terminal (try `estado status` inside a project)".into(),
+        ));
+    }
+    tui::project::run(Start::All).map_err(|e| CmdError::Io(format!("viewer: {e}")))
 }
 
 fn init(target: &Path) -> Result<(), CmdError> {

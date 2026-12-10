@@ -360,13 +360,16 @@ fn init_refuses_home_and_stubs_exit_2() {
             "refusing to init in your home folder",
         ));
     assert!(!home.join(".estado/log").exists());
-    for v in ["all", "install"] {
-        estado(&home, &home)
-            .arg(v)
-            .assert()
-            .code(2)
-            .stderr(predicates::str::contains("not implemented yet"));
-    }
+    estado(&home, &home)
+        .arg("all")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("needs a terminal"));
+    estado(&home, &home)
+        .arg("install")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("not implemented yet"));
     // No verb, no terminal, no project: the same usage error as `status`.
     estado(&home, &home)
         .assert()
