@@ -80,12 +80,16 @@ fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(s.width())))
 }
 
-fn row_text(r: &ProjectSummary, name_w: usize, now: jiff::Timestamp) -> String {
-    let q = if r.open_q > 0 {
-        pad(&format!("❓{}", r.open_q), 4)
+fn q_cell(n: usize) -> String {
+    if n > 0 {
+        format!("❓{n}")
     } else {
-        " ".repeat(4)
-    };
+        String::new()
+    }
+}
+
+fn row_text(r: &ProjectSummary, q_w: usize, name_w: usize, now: jiff::Timestamp) -> String {
+    let q = pad(&q_cell(r.open_q), q_w);
     let name = pad(&fit(&r.name, NAME_MAX), name_w);
     if r.missing {
         return format!("{q}{name}  (missing — f to forget)");
@@ -124,6 +128,18 @@ pub fn render_all(
     selected: usize,
     now: jiff::Timestamp,
 ) {
+    render_all_with(f, area, rows, selected, now, None);
+}
+
+/// Like `render_all`; a `notice` replaces the footer.
+pub fn render_all_with(
+    f: &mut Frame,
+    area: Rect,
+    rows: &[ProjectSummary],
+    selected: usize,
+    now: jiff::Timestamp,
+    notice: Option<&str>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -143,6 +159,13 @@ pub fn render_all(
         .map(|r| r.name.width().min(NAME_MAX))
         .max()
         .unwrap_or(0);
+    // The question column fits the widest count plus one space.
+    let q_w = rows
+        .iter()
+        .map(|r| q_cell(r.open_q).width())
+        .max()
+        .filter(|w| *w > 0)
+        .map_or(0, |w| w + 1);
     let h = parts[1].height as usize;
     let lines: Vec<Line> = if rows.is_empty() {
         vec![Line::styled(
@@ -155,9 +178,16 @@ pub fn render_all(
             .skip(offset(selected, h))
             .take(h)
             .map(|(i, r)| {
-                let text = fit(&row_text(r, name_w, now), w);
+                let text = fit(&row_text(r, q_w, name_w, now), w);
                 if i == selected {
-                    Line::styled(pad(&text, w), SELECTED)
+                    let st = if r.open_q > 0 {
+                        SELECTED.patch(HEAD)
+                    } else {
+                        SELECTED
+                    };
+                    Line::styled(pad(&text, w), st)
+                } else if r.open_q > 0 {
+                    Line::styled(text, HEAD)
                 } else if r.missing {
                     Line::styled(text, DIM)
                 } else {
@@ -168,7 +198,11 @@ pub fn render_all(
     };
     f.render_widget(Paragraph::new(lines), parts[1]);
     let footer = "[Enter] open  [j/k] select  [f] forget missing  [q] quit";
-    f.render_widget(Paragraph::new(Line::styled(fit(footer, w), DIM)), parts[2]);
+    let line = match notice {
+        Some(n) => Line::styled(fit(n, w), Style::new().fg(Color::Red)),
+        None => Line::styled(fit(footer, w), DIM),
+    };
+    f.render_widget(Paragraph::new(line), parts[2]);
 }
 
 #[cfg(test)]
@@ -240,6 +274,20 @@ pub(crate) mod tests {
             d_row.contains('D') && d_row.contains("f to forget"),
             "{d_row}"
         );
+        // Column order: question count, name, bar, done/total, counts, age.
+        let at = |needle: &str| {
+            a.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} in {a}"))
+        };
+        let cols = [
+            at("❓2"),
+            at("A "),
+            at("░░░"),
+            at("0/1"),
+            at("🔄1"),
+            at("ago"),
+        ];
+        assert!(cols.windows(2).all(|p| p[0] < p[1]), "{a}");
         let ia = l.iter().position(|s| s.contains("❓2")).unwrap();
         let id = l.iter().position(|s| s.contains("(missing")).unwrap();
         assert!(ia < id);

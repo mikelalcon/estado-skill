@@ -149,11 +149,12 @@ fn is_past(v: &ProjectView) -> bool {
     v.plan + 1 < v.board.plans.len()
 }
 
-/// True when the log should be re-read: at least `POLL` since the last check.
+/// True when the all projects screen is due a refresh: at least `ALL_EVERY` since the last.
 fn all_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= ALL_EVERY
 }
 
+/// True when the log should be re-read: at least `POLL` since the last check.
 fn poll_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= POLL
 }
@@ -343,6 +344,8 @@ struct App {
     last_all: Instant,
     /// The open project came from the all projects screen, so Esc goes back there.
     from_all: bool,
+    /// One-line message shown in place of the footer on the All screen.
+    notice: Option<String>,
 }
 
 impl App {
@@ -369,6 +372,7 @@ impl App {
             rows: Vec::new(),
             last_all: Instant::now(),
             from_all: false,
+            notice: None,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -395,15 +399,16 @@ impl App {
         Ok(())
     }
 
+    /// Fresh entry or return from a project: the cursor lands on the open project's row,
+    /// else on row 0.
     fn enter_all(&mut self) {
         self.selected = 0;
-        self.refresh_rows();
+        self.refresh_rows(self.root.clone());
         self.go(Screen::All);
     }
 
     /// Re-summarize every registered project, keeping the selection on the same project.
-    fn refresh_rows(&mut self) {
-        let keep = self.rows.get(self.selected).map(|r| r.root.clone());
+    fn refresh_rows(&mut self, keep: Option<PathBuf>) {
         let mut rows: Vec<ProjectSummary> = self
             .home
             .as_deref()
@@ -422,6 +427,7 @@ impl App {
     }
 
     fn key_all(&mut self, k: KeyEvent) -> bool {
+        self.notice = None;
         match k.code {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
@@ -431,9 +437,10 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(r) = self.rows.get(self.selected).filter(|r| !r.missing) {
-                    let root = r.root.clone();
-                    if self.load_project(root).is_ok() {
-                        self.from_all = true;
+                    let (root, name) = (r.root.clone(), r.name.clone());
+                    match self.load_project(root) {
+                        Ok(()) => self.from_all = true,
+                        Err(e) => self.notice = Some(format!("cannot open {name}: {e}")),
                     }
                 }
             }
@@ -442,7 +449,8 @@ impl App {
                     && r.missing
                 {
                     let _ = registry::forget(home, &r.root);
-                    self.refresh_rows();
+                    let keep = self.rows.get(self.selected + 1).map(|r| r.root.clone());
+                    self.refresh_rows(keep);
                 }
             }
             _ => {}
@@ -465,7 +473,8 @@ impl App {
     fn poll_log(&mut self) -> bool {
         if self.screen == Screen::All {
             if all_due(self.last_all, Instant::now()) {
-                self.refresh_rows();
+                let keep = self.rows.get(self.selected).map(|r| r.root.clone());
+                self.refresh_rows(keep);
                 return true;
             }
             return false;
@@ -510,9 +519,14 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         let area = f.area();
         match self.screen {
-            Screen::All => {
-                all::render_all(f, area, &self.rows, self.selected, clock::now().timestamp())
-            }
+            Screen::All => all::render_all_with(
+                f,
+                area,
+                &self.rows,
+                self.selected,
+                clock::now().timestamp(),
+                self.notice.as_deref(),
+            ),
             Screen::Project => render_project(f, area, &self.view(self.last_plan())),
             Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
             Screen::Timeline(i) => {
@@ -986,6 +1000,39 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.screen, Screen::All);
         assert!(press(&mut app, KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn esc_back_to_all_keeps_your_place() {
+        let (_h, _w, mut app, _r) = all_app();
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        let name = app.rows[2].name.clone();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.name, name);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.screen, app.selected), (Screen::All, 2));
+        // [a] from a project starts on that project's row.
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn unreadable_project_shows_notice() {
+        let (_h, w, mut app, _r) = all_app();
+        // B is row 1; make its log a directory so loading fails after the summary succeeded.
+        press(&mut app, KeyCode::Char('j'));
+        let log = w.path().join("B/.estado/log");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::All);
+        let l = screen_lines(&app);
+        assert!(l.last().unwrap().contains("cannot open B"), "{l:#?}");
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app.notice.is_none());
     }
 
     #[test]
