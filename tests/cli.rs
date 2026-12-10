@@ -425,3 +425,57 @@ fn closed_stdout_does_not_panic() {
     );
     assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"));
 }
+
+#[test]
+fn recall_writes_once_and_is_validated() {
+    let (_d, root, home) = project();
+    let r = |a: &[&str]| ok(&root, &home, a);
+    r(&["add", "t"]);
+    r(&["ask", "zstd or lz4?"]);
+    r(&["ask", "second?"]);
+    r(&["answer", "Q2", "x"]);
+    for bad in [["recall", "Q9"], ["recall", "Q2"], ["recall", "1"]] {
+        estado(&root, &home).args(bad).assert().code(2);
+    }
+    let before = log(&root);
+    assert_eq!(r(&["recall", "Q1"]), "Q1 RECALLED");
+    let once = log(&root);
+    assert_eq!(once.len(), before.len() + 1);
+    assert!(once.last().unwrap().ends_with(" QUESTION_RECALLED Q1"));
+    // already pending: nothing written, same answer, exit 0
+    assert_eq!(r(&["recall", "Q1"]), "Q1 RECALLED");
+    assert_eq!(log(&root), once);
+    let status = r(&["status"]);
+    assert!(
+        status.contains("OPEN_QUESTION Q1 \"zstd or lz4?\" RECALLED"),
+        "{status}"
+    );
+    for g in estado::tui::glyphs::GLYPHS {
+        assert!(!status.contains(g), "icon {g} leaked");
+    }
+    // retired question cannot be recalled
+    r(&["retire", "Q1", "moot"]);
+    estado(&root, &home).args(["recall", "Q1"]).assert().code(2);
+}
+
+#[test]
+fn check_rejects_delivery_without_pending_recall() {
+    use estado::commands::check;
+    use estado::event::Event;
+    use estado::format::parse_all;
+    use estado::replay::replay;
+    let t = "2026-12-10T15:00:00+00:00";
+    let base = format!("{t} OPEN_QUESTION Q1 \"q?\"\n");
+    let q = "Q1".parse().unwrap();
+    let b = replay(&parse_all(&base));
+    assert!(check(&b, &Event::Delivered { q }).is_err());
+    assert!(check(&b, &Event::Recalled { q }).is_ok());
+    let b = replay(&parse_all(&format!("{base}{t} QUESTION_RECALLED Q1\n")));
+    assert!(check(&b, &Event::Delivered { q }).is_ok());
+    assert!(check(&b, &Event::Recalled { q }).is_ok());
+    let b = replay(&parse_all(&format!(
+        "{base}{t} QUESTION_RECALLED Q1\n{t} QUESTION_ANSWERED Q1 \"x\"\n"
+    )));
+    assert!(check(&b, &Event::Delivered { q }).is_err());
+    assert!(check(&b, &Event::Recalled { q }).is_err());
+}

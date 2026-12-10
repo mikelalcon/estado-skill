@@ -162,6 +162,9 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .into_iter()
         .map(|q| {
             let mut s = format!("OPEN_QUESTION {} {}", q.q, quote(&q.text));
+            if q.recall_pending {
+                s.push_str(" RECALLED");
+            }
             if let Some(t) = q.task {
                 s.push_str(&format!(" task {t}"));
             }

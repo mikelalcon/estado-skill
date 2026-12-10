@@ -85,6 +85,12 @@ pub enum Event {
         q: QId,
         why: String,
     },
+    Recalled {
+        q: QId,
+    },
+    Delivered {
+        q: QId,
+    },
     Decide {
         d: DId,
         q: Option<QId>,
@@ -139,6 +145,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "OPEN_QUESTION",
     "QUESTION_ANSWERED",
     "QUESTION_RETIRED",
+    "QUESTION_RECALLED",
+    "QUESTION_DELIVERED",
     "DECISION",
     "SESSION",
     "BACKFILL_START",
@@ -182,6 +190,8 @@ impl Event {
             Event::Ask { .. } => "OPEN_QUESTION",
             Event::Answer { .. } => "QUESTION_ANSWERED",
             Event::Retire { .. } => "QUESTION_RETIRED",
+            Event::Recalled { .. } => "QUESTION_RECALLED",
+            Event::Delivered { .. } => "QUESTION_DELIVERED",
             Event::Decide { .. } => "DECISION",
             Event::Session { .. } => "SESSION",
             Event::BackfillStart { .. } => "BACKFILL_START",
@@ -246,6 +256,7 @@ impl Event {
             Event::Answer { q, summary: t } | Event::Retire { q, why: t } => {
                 vec![word(q), text(t)]
             }
+            Event::Recalled { q } | Event::Delivered { q } => vec![word(q)],
             Event::Decide {
                 d,
                 q,
@@ -353,6 +364,8 @@ impl Event {
                 q: a.q()?,
                 why: a.text()?,
             },
+            "QUESTION_RECALLED" => Event::Recalled { q: a.q()? },
+            "QUESTION_DELIVERED" => Event::Delivered { q: a.q()? },
             "DECISION" => Event::Decide {
                 d: a.d()?,
                 q: a.q(),

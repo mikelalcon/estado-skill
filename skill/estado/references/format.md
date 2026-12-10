@@ -54,6 +54,8 @@ spellings alike. `[x]` marks an optional argument.
 | `OPEN_QUESTION` | Qn [task] "question" | question becomes OPEN |
 | `QUESTION_ANSWERED` | Qn "summary" | question becomes ANSWERED |
 | `QUESTION_RETIRED` | Qn "why" | question becomes RETIRED (no longer relevant) |
+| `QUESTION_RECALLED` | Qn | the user asked for this open question to be asked again |
+| `QUESTION_DELIVERED` | Qn | the recall of Qn was handed to the agent |
 | `DECISION` | Dn [Qn] [task] "decision and why" | a recorded decision |
 | `SESSION` | agent session-id ["start folder"] | an agent session worked here (resume: `cd "start folder"`) |
 | `BACKFILL_START` | "how it was reconstructed" | following lines were reconstructed by `estado import` |

@@ -50,6 +50,8 @@ pub struct Question {
     pub text: String,
     pub state: QState,
     pub asked: Ts,
+    /// The user asked (in the viewer) for this question to be asked again, and it was not delivered yet.
+    pub recall_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +218,14 @@ impl Plan {
             .filter(|q| q.state == QState::Open)
             .collect()
     }
+
+    /// Open questions whose recall is still waiting for delivery, in id order.
+    pub fn pending_recalls(&self) -> Vec<&Question> {
+        self.questions
+            .values()
+            .filter(|q| q.state == QState::Open && q.recall_pending)
+            .collect()
+    }
 }
 
 impl Board {
@@ -352,17 +362,30 @@ impl Plan {
                         text: text.clone(),
                         state: QState::Open,
                         asked: at,
+                        recall_pending: false,
                     },
                 );
             }
             Event::Answer { q, summary } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Answered(summary.clone());
+                    question.recall_pending = false;
                 }
             }
             Event::Retire { q, why } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Retired(why.clone());
+                    question.recall_pending = false;
+                }
+            }
+            Event::Recalled { q } => {
+                if let Some(question) = self.questions.get_mut(q) {
+                    question.recall_pending = true;
+                }
+            }
+            Event::Delivered { q } => {
+                if let Some(question) = self.questions.get_mut(q) {
+                    question.recall_pending = false;
                 }
             }
             Event::Decide { d, q, task, text } => {
@@ -792,6 +815,8 @@ mod tests {
                 q: QId(3),
                 why: "moot".into(),
             },
+            Event::Recalled { q: QId(3) },
+            Event::Delivered { q: QId(3) },
             Event::Decide {
                 d: DId(2),
                 q: None,
@@ -1000,6 +1025,50 @@ mod tests {
                 ev.name()
             );
         }
+    }
+
+    #[test]
+    fn recall_pending_follows_the_events() {
+        let open = r#"OPEN_QUESTION Q3 "zstd?""#;
+        let pend = |t: &str| {
+            let b = board(t);
+            let p = b.current();
+            (
+                p.questions[&QId(3)].recall_pending,
+                p.pending_recalls().len(),
+            )
+        };
+        assert_eq!(pend(&log![open]), (false, 0));
+        assert_eq!(pend(&log![open, "QUESTION_RECALLED Q3"]), (true, 1));
+        assert_eq!(
+            pend(&log![open, "QUESTION_RECALLED Q3", "QUESTION_DELIVERED Q3"]),
+            (false, 0)
+        );
+        assert_eq!(
+            pend(&log![
+                open,
+                "QUESTION_RECALLED Q3",
+                "QUESTION_RECALLED Q3",
+                "QUESTION_DELIVERED Q3"
+            ]),
+            (false, 0)
+        );
+        assert_eq!(
+            pend(&log![
+                open,
+                "QUESTION_RECALLED Q3",
+                r#"QUESTION_ANSWERED Q3 "x""#
+            ]),
+            (false, 0)
+        );
+        assert_eq!(
+            pend(&log![
+                open,
+                "QUESTION_RECALLED Q3",
+                r#"QUESTION_RETIRED Q3 "x""#
+            ]),
+            (false, 0)
+        );
     }
 
     #[test]

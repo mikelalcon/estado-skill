@@ -130,6 +130,10 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true)]
         why: String,
     },
+    /// Ask the agent to put an open question to the user again
+    Recall {
+        q: QId,
+    },
     /// Record a decision; prints the new id
     Decide {
         #[arg(num_args = 1..=3, allow_hyphen_values = true, value_name = "[QID] [TASK] TEXT")]

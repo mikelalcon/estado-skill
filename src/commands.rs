@@ -138,6 +138,17 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             open_question(plan, *q)?;
             None
         }
+        Event::Recalled { q } => {
+            open_question(plan, *q)?;
+            None
+        }
+        Event::Delivered { q } => {
+            open_question(plan, *q)?;
+            if !plan.questions[q].recall_pending {
+                return usage(format!("{q} has no recall pending"));
+            }
+            None
+        }
         Event::Decide { q, task, .. } => {
             if let Some(q) = q {
                 known_question(plan, *q)?;
@@ -331,6 +342,20 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             check(b, &ev)?;
             Ok((ev, ok(format!("{q} RETIRED"), None)))
         }),
+        Cmd::Recall { q } => {
+            let now = crate::clock::now();
+            store.transact_opt_at(&now, |b| {
+                let ev = Event::Recalled { q: *q };
+                check(b, &ev)?;
+                // Already pending: nothing to write.
+                Ok(if b.current().questions[q].recall_pending {
+                    None
+                } else {
+                    Some(ev)
+                })
+            })?;
+            Ok(ok(format!("{q} RECALLED"), None))
+        }
         Cmd::Decide { args } => {
             let (text, lead) = match args.split_last() {
                 Some((t, lead)) => (t, lead),
