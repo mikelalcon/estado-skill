@@ -226,6 +226,20 @@ fn timing(items: &[(&TimelineItem, &Event)], id: TaskId, now: i64) -> Timing {
     t
 }
 
+/// When the task reached its current terminal state; `None` when it is not terminal.
+/// The one source for "when did it finish": the card's own timing.
+pub fn finished_at(plan: &Plan, id: TaskId) -> Option<jiff::Timestamp> {
+    let task = plan.task(id)?;
+    if !matches!(
+        task.status,
+        Status::Done | Status::Failed | Status::Cancelled
+    ) {
+        return None;
+    }
+    let tm = timing(&items_for(plan, id), id, 0);
+    jiff::Timestamp::from_second(tm.finished?).ok()
+}
+
 fn items_for(plan: &Plan, id: TaskId) -> Vec<(&TimelineItem, &Event)> {
     let own_questions: Vec<QId> = plan
         .questions
@@ -405,6 +419,11 @@ pub fn lines_with(
             let at = tm
                 .finished
                 .map_or(String::new(), |f| format!(" {}", t_at(f)));
+            let age = tm
+                .finished
+                .and_then(|f| jiff::Timestamp::from_second(f).ok())
+                .map(|f| glyphs::ago(f, now.timestamp()));
+            let with_age = |s: &str| age.as_ref().map_or(s.to_string(), |a| format!("{s} · {a}"));
             let reason = |pick: fn(&Event) -> Option<&String>| {
                 items
                     .iter()
@@ -418,17 +437,19 @@ pub fn lines_with(
                         (Some(s), Some(f)) => format!(" after {}", span(f - s)),
                         _ => String::new(),
                     };
-                    format!("Done{at}{after}")
+                    with_age(&format!("Done{at}{after}"))
                 }
                 Status::Failed => format!(
-                    "Failed{at}{}",
+                    "{}{}",
+                    with_age(&format!("Failed{at}")),
                     reason(|e| match e {
                         Event::Fail { reason, .. } => Some(reason),
                         _ => None,
                     })
                 ),
                 _ => format!(
-                    "Cancelled{at}{}",
+                    "{}{}",
+                    with_age(&format!("Cancelled{at}")),
                     reason(|e| match e {
                         Event::Cancel { reason, .. } => Some(reason),
                         _ => None,
@@ -852,20 +873,38 @@ mod tests {
             s(&format!(
                 "{T}10:05:00+00:00 TASK_STARTED 1\n{T}12:00:00+00:00 TASK_DONE 1\n"
             )),
-            "Done 12:00 after 1h 55m"
+            "Done 12:00 after 1h 55m · now"
         );
         assert_eq!(
             s(&format!(
                 "{T}10:05:00+00:00 TASK_STARTED 1\n{T}12:00:00+00:00 TASK_FAILED 1 \"disk died\"\n"
             )),
-            "Failed 12:00: disk died"
+            "Failed 12:00 · now: disk died"
         );
         assert_eq!(
             s(&format!(
                 "{T}10:05:00+00:00 TASK_STARTED 1\n{T}12:00:00+00:00 TASK_CANCELLED 1 \"no longer needed\"\n"
             )),
-            "Cancelled 12:00: no longer needed"
+            "Cancelled 12:00 · now: no longer needed"
         );
+    }
+
+    #[test]
+    fn terminal_sentences_carry_the_age() {
+        let log = format!(
+            "# estado log v1\n{T}10:00:00+00:00 NEW_TASK 1 \"a\"\n{T}10:05:00+00:00 TASK_STARTED 1\n{T}12:00:00+00:00 TASK_DONE 1\n\
+{T}10:00:00+00:00 NEW_TASK 2 \"b\"\n{T}12:00:00+00:00 TASK_FAILED 2 \"disk died\"\n"
+        );
+        let p = plan_of(&log);
+        let later = at("2026-12-12T12:30:00+00:00");
+        let first = |id| {
+            text_at(&p, id, 80, later.clone())
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap()
+        };
+        assert_eq!(first("1"), "Done 12-10 12:00 after 1h 55m · 2d ago");
+        assert_eq!(first("2"), "Failed 12-10 12:00 · 2d ago: disk died");
     }
 
     #[test]

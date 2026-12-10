@@ -27,6 +27,8 @@ use crate::replay::{Board, Plan, Status, Task};
 use crate::store::{CmdError, Store};
 use crate::{clock, git, project, registry, status};
 
+/// Ages shown on screen are redrawn at least this often.
+const AGE_EVERY: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(500);
 const DELIVERY_EVERY: Duration = Duration::from_secs(10);
 const ALL_EVERY: Duration = Duration::from_secs(2);
@@ -142,7 +144,7 @@ fn row(left: &str, right: &str, width: usize, style: Style) -> Line<'static> {
     Line::from(spans)
 }
 
-fn task_right(plan: &Plan, t: &Task, v: &ProjectView) -> String {
+fn task_right(plan: &Plan, t: &Task, v: &ProjectView, with_age: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     if t.status == Status::InProgress
         && let Some(p) = plan.pct(t.id)
@@ -172,12 +174,20 @@ fn task_right(plan: &Plan, t: &Task, v: &ProjectView) -> String {
             None => {}
         }
     }
+    if with_age && let Some(f) = card::finished_at(plan, t.id) {
+        parts.push(ago(f, v.now));
+    }
     parts.join(" ")
 }
 
 /// True when the view shows a plan that is not the board's current one.
 fn is_past(v: &ProjectView) -> bool {
     v.plan + 1 < v.board.plans.len()
+}
+
+/// Ages on screen move once a minute: a redraw is due when `AGE_EVERY` passed since the last.
+fn redraw_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= AGE_EVERY
 }
 
 /// True when the all projects screen is due a refresh: at least `ALL_EVERY` since the last.
@@ -273,8 +283,16 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
             Status::Done | Status::Cancelled => DIM,
             _ => Style::new(),
         };
+        // The age goes first when the title would be cut for it.
+        let full = task_right(plan, t, v, true);
+        let right_max = width.saturating_sub(width * 40 / 100 + 1);
+        let right = if full.width() <= right_max && left.width() + 1 + full.width() <= width {
+            full
+        } else {
+            task_right(plan, t, v, false)
+        };
         out.push(BodyLine {
-            line: row(&left, &task_right(plan, t, v), width, style),
+            line: row(&left, &right, width, style),
             target: Some(Target::Task(t.id)),
         });
     }
@@ -1038,13 +1056,15 @@ fn restore_stop_handlers() {
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let mut dirty = true;
+    let mut last_draw = Instant::now();
     loop {
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        if dirty {
+        if dirty || redraw_due(last_draw, Instant::now()) {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
+            last_draw = Instant::now();
         }
         if event::poll(POLL)? {
             match event::read()? {
@@ -1156,6 +1176,51 @@ pub(crate) mod tests {
         l.iter()
             .find(|s| s.contains(needle))
             .unwrap_or_else(|| panic!("no line with {needle:?} in {l:#?}"))
+    }
+
+    fn ago_log() -> String {
+        let d = "2026-12-08T12:00:00+00:00";
+        format!(
+            "# estado log v1\n{d} NEW_TASK 1 \"Alpha done\"\n{d} TASK_DONE 1\n\
+{d} NEW_TASK 2 \"Beta failed\"\n{d} TASK_FAILED 2 \"x\"\n\
+{d} NEW_TASK 3 \"Gamma cancelled\"\n{d} TASK_CANCELLED 3 \"x\"\n\
+{d} NEW_TASK 4 \"Delta working\"\n{d} TASK_STARTED 4\n\
+{d} NEW_TASK 5 \"Eps stalled\"\n{d} TASK_STARTED 5\n{d} TASK_STALLED 5 \"zz\"\n\
+{d} NEW_TASK 6 \"Zeta defined\"\n\
+{d} NEW_TASK 7 \"Eta reopened\"\n{d} TASK_DONE 7\n2026-12-09T12:00:00+00:00 TASK_PROGRESS 7 50% \"more\"\n"
+        )
+    }
+
+    #[test]
+    fn finished_rows_end_with_their_age_and_others_have_none() {
+        let l = draw(&ago_log(), 60, 24, false);
+        for (n, word) in [("Alpha", "2d ago"), ("Beta", "2d ago"), ("Gamma", "2d ago")] {
+            let r = find(&l, n);
+            assert!(r.ends_with(word), "{r}");
+        }
+        for n in ["Delta", "Eps", "Zeta", "Eta"] {
+            assert!(!find(&l, n).contains("ago"), "{}", find(&l, n));
+        }
+    }
+
+    #[test]
+    fn age_is_dropped_before_the_title_is_cut() {
+        let log = ago_log();
+        // "  ✅ 1 Alpha done" is 17 cells wide; with " 2d ago" it needs 24.
+        for w in 17..40u16 {
+            let l = draw(&log, w, 24, false);
+            for s in &l {
+                assert!(s.width() <= w as usize, "{w}: {s}");
+            }
+            let r = find(&l, "Alpha");
+            if r.contains("ago") {
+                assert!(r.contains("Alpha done"), "{w}: {r}");
+            }
+            if w < 24 {
+                assert!(!r.contains("ago"), "{w}: {r}");
+            }
+        }
+        assert!(find(&draw(&log, 24, 24, false), "Alpha").ends_with("2d ago"));
     }
 
     #[test]
@@ -1496,6 +1561,14 @@ pub(crate) mod tests {
         let t0 = Instant::now();
         assert!(!all_due(t0, t0 + Duration::from_millis(1999)));
         assert!(all_due(t0, t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn redraw_due_every_minute() {
+        let t0 = Instant::now();
+        assert!(!redraw_due(t0, t0 + AGE_EVERY - Duration::from_millis(1)));
+        assert!(redraw_due(t0, t0 + AGE_EVERY));
+        assert!(!redraw_due(t0 + AGE_EVERY, t0));
     }
 
     #[test]
