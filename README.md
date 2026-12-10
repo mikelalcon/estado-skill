@@ -59,7 +59,7 @@ the list of all registered projects.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open it (a task card comes later); on the plans and projects screens: open the selected plan or project |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered); on a task: open its card (times, progress, questions, decisions, delivery, history; `j`/`k` scroll, `Esc` goes back to where you were); on the plans and projects screens: open the selected plan or project |
 | `Esc` | go back |
 | `t` | timeline |
 | `p` | past plans |

@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::all::{self, ProjectSummary};
 use super::glyphs::{self, ago, fit};
-use super::{plans, timeline};
+use super::{card, plans, timeline};
 use crate::cli::Cmd;
 use crate::commands;
 use crate::event::Stall;
@@ -45,6 +45,8 @@ enum Screen {
     Plans,
     PastPlan(usize),
     All,
+    /// The card of one task, opened from the project or a past-plan screen.
+    Card(TaskId),
 }
 
 /// What a line of the project screen stands for. Selection is by identity, so it survives
@@ -482,6 +484,8 @@ struct App {
     from_all: bool,
     /// One-line message shown in place of the footer.
     notice: Option<String>,
+    /// Where the open task card came from: screen, scroll, selection, selection index.
+    card_from: Option<(Screen, u16, Option<Target>, usize)>,
 }
 
 impl App {
@@ -512,6 +516,7 @@ impl App {
             last_all: Instant::now(),
             from_all: false,
             notice: None,
+            card_from: None,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -739,8 +744,38 @@ impl App {
         }
     }
 
-    /// Hook for the task card (opened by Enter or a click on a task).
-    fn open_task(&mut self, _id: TaskId) {}
+    /// Open the card of task `id`, remembering where to come back to.
+    fn open_task(&mut self, id: TaskId) {
+        if !matches!(self.screen, Screen::Project | Screen::PastPlan(_)) {
+            return;
+        }
+        self.card_from = Some((self.screen, self.scroll, self.selected, self.sel_index));
+        self.screen = Screen::Card(id);
+        self.scroll = 0;
+    }
+
+    /// Leave the card: same screen, scroll and selection as before.
+    fn close_card(&mut self) {
+        match self.card_from.take() {
+            Some((screen, scroll, selected, idx)) => {
+                self.screen = screen;
+                self.scroll = scroll;
+                self.selected = selected;
+                self.sel_index = idx;
+                self.reconcile_selection();
+            }
+            None => self.go(Screen::Project),
+        }
+    }
+
+    /// The plan the open card reads from.
+    fn card_plan(&self) -> Option<&Plan> {
+        let i = match self.card_from {
+            Some((Screen::PastPlan(i), ..)) => i,
+            _ => self.last_plan(),
+        };
+        self.board.plans.get(i)
+    }
 
     /// Ask the agent to put question `q` to the user again, through the same write path as
     /// `estado recall`. Whatever the store says about `q` now, not what the screen showed.
@@ -815,6 +850,11 @@ impl App {
                 }
             }
             Screen::Plans => plans::render_plans(f, area, &self.board, self.cursor),
+            Screen::Card(id) => {
+                if let Some(p) = self.card_plan() {
+                    card::render(f, area, p, id, &clock::now(), self.scroll);
+                }
+            }
         }
     }
 
@@ -843,6 +883,9 @@ impl App {
                 .plans
                 .get(i)
                 .map_or(0, |p| timeline::max_scroll(p, area)),
+            Screen::Card(id) => self
+                .card_plan()
+                .map_or(0, |p| card::max_scroll(p, id, &clock::now(), area)),
             Screen::Plans | Screen::All => 0,
         };
         let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
@@ -851,6 +894,7 @@ impl App {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Esc => match self.screen {
+                Screen::Card(_) => self.close_card(),
                 Screen::Project if self.from_all => self.enter_all(),
                 Screen::Project | Screen::All => {}
                 Screen::PastPlan(_) => self.go(Screen::Plans),
@@ -884,6 +928,7 @@ impl App {
                     self.go(Screen::Project);
                 }
             }
+            _ if matches!(self.screen, Screen::Card(_)) && !(down || up) => {}
             _ if down => self.scroll = (self.scroll + 1).min(max),
             _ if up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('t') => {
@@ -1667,14 +1712,65 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tasks_activate_without_effect_for_now() {
+    fn enter_on_task_opens_card_and_esc_returns_with_selection_and_scroll() {
         let (d, mut app) = app_with(SEL_LOG);
         for _ in 0..3 {
             press(&mut app, KeyCode::Char('j'));
         }
+        app.scroll = 2;
         let before = log_text(&d);
         press(&mut app, KeyCode::Enter);
-        assert_eq!((log_text(&d), app.selected), (before, Some(task(1))));
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        let l = screen_lines(&app);
+        assert!(l[0].starts_with("1 alpha"), "{l:#?}");
+        assert!(l.last().unwrap().contains("[Esc] back"), "{l:#?}");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
+        assert_eq!((app.selected, app.scroll), (Some(task(1)), 2));
+        assert_eq!(log_text(&d), before);
+        // A click on a task opens it too.
+        app.scroll = 0;
+        let y = row_of(&app, "beta");
+        click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(2)));
+    }
+
+    #[test]
+    fn past_plan_task_opens_card_and_esc_returns_to_that_plan() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(task(1)));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        assert!(screen_lines(&app)[0].starts_with("1 oldtask"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+        assert_eq!(app.selected, Some(task(1)));
+    }
+
+    #[test]
+    fn card_survives_the_task_vanishing_and_tiny_terminals() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        press(&mut app, KeyCode::Enter);
+        append(&_d, &format!("{T}6+00:00 DELETE_TASK 1\n"));
+        app.poll_log();
+        assert!(screen_lines(&app)[0].contains("no longer in this plan"));
+        let tiny = Rect::new(0, 0, 3, 2);
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), tiny);
+        let mut t = Terminal::new(TestBackend::new(3, 2)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let mut t = Terminal::new(TestBackend::new(1, 1)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
     }
 
     #[test]
