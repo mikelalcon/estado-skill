@@ -1,0 +1,389 @@
+//! Write verbs: validate against the current plan, then append one event.
+
+use crate::cli::Cmd;
+use crate::event::{Event, Stall};
+use crate::git;
+use crate::ids::{DId, QId, TaskId};
+use crate::replay::{Board, Plan, QState, Status};
+use crate::store::{CmdError, Store};
+use std::path::Path;
+
+pub struct Outcome {
+    pub stdout: String,
+    pub warning: Option<String>,
+}
+
+fn usage<T>(m: impl Into<String>) -> Result<T, CmdError> {
+    Err(CmdError::Usage(m.into()))
+}
+
+fn ok(stdout: String, warning: Option<String>) -> Outcome {
+    Outcome { stdout, warning }
+}
+
+fn status_name(s: Status) -> &'static str {
+    match s {
+        Status::Defined => "DEFINED",
+        Status::InProgress => "IN_PROGRESS",
+        Status::Stalled => "STALLED",
+        Status::Done => "DONE",
+        Status::Failed => "FAILED",
+        Status::Cancelled => "CANCELLED",
+    }
+}
+
+fn state_name(s: &QState) -> &'static str {
+    match s {
+        QState::Open => "OPEN",
+        QState::Answered(_) => "ANSWERED",
+        QState::Retired(_) => "RETIRED",
+    }
+}
+
+/// The task's current status; error if unknown or deleted.
+fn live(plan: &Plan, id: TaskId) -> Result<Status, CmdError> {
+    match plan.task(id) {
+        Some(t) => Ok(t.status),
+        None => usage(format!("unknown task id {id} in the current plan")),
+    }
+}
+
+/// Warning when `verb` is odd from the task's current status.
+fn odd(
+    plan: &Plan,
+    id: TaskId,
+    verb: &str,
+    allowed: &[Status],
+) -> Result<Option<String>, CmdError> {
+    let st = live(plan, id)?;
+    Ok((!allowed.contains(&st))
+        .then(|| format!("{id} is {}; {verb} is unusual here", status_name(st))))
+}
+
+fn open_question(plan: &Plan, q: QId) -> Result<(), CmdError> {
+    match plan.questions.get(&q) {
+        None => usage(format!("unknown question {q} in the current plan")),
+        Some(x) if x.state != QState::Open => {
+            usage(format!("{q} is not open (it is {})", state_name(&x.state)))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn known_question(plan: &Plan, q: QId) -> Result<(), CmdError> {
+    if plan.questions.contains_key(&q) {
+        Ok(())
+    } else {
+        usage(format!("unknown question {q} in the current plan"))
+    }
+}
+
+fn parse_pct(s: &str) -> Result<u8, CmdError> {
+    let n = s.strip_suffix('%').unwrap_or(s);
+    match n.parse::<u8>() {
+        Ok(p) if p <= 100 && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Ok(p),
+        _ => usage(format!("progress must be 0-100 (40 or 40%), got {s:?}")),
+    }
+}
+
+fn word(what: &str, s: &str) -> Result<String, CmdError> {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"') {
+        return usage(format!("{what} must be one word, got {s:?}"));
+    }
+    Ok(s.to_string())
+}
+
+fn task_arg(s: &str) -> Result<TaskId, CmdError> {
+    s.parse()
+        .or_else(|_| usage(format!("not a task id: {s:?}")))
+}
+
+fn word_to_q(s: &str) -> Result<QId, CmdError> {
+    s.parse()
+        .or_else(|_| usage(format!("not a question id: {s:?}")))
+}
+
+pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdError> {
+    match cmd {
+        Cmd::Add { args } => {
+            let (parent, title) = match args.as_slice() {
+                [t] => (None, t),
+                [p, t] => (Some(task_arg(p)?), t),
+                _ => return usage("usage: estado add [PARENT] \"title\""),
+            };
+            store.transact(|b| {
+                let plan = b.current();
+                let parent = match parent {
+                    None => None,
+                    Some(p) if p.is_sub() => {
+                        return usage(format!("{p} is a subtask; subtasks cannot have subtasks"));
+                    }
+                    Some(p) => {
+                        live(plan, p)?;
+                        Some(p.task)
+                    }
+                };
+                let id = b.alloc_task(parent);
+                Ok((
+                    Event::NewTask {
+                        id,
+                        title: title.clone(),
+                    },
+                    ok(id.to_string(), None),
+                ))
+            })
+        }
+        Cmd::Start { id } => transition(
+            store,
+            *id,
+            "start",
+            &[Status::Defined, Status::Failed],
+            "IN_PROGRESS",
+            |id| Event::Start { id },
+        ),
+        Cmd::Progress { id, pct, msg, slow } => {
+            let pct = parse_pct(pct)?;
+            transition(
+                store,
+                *id,
+                "progress",
+                &[Status::Defined, Status::InProgress],
+                "IN_PROGRESS",
+                |id| Event::Progress {
+                    id,
+                    pct,
+                    msg: msg.clone(),
+                    slow: slow.clone(),
+                },
+            )
+        }
+        Cmd::Stall { id, on } => {
+            let q = on.parse::<QId>().ok();
+            store.transact(|b| {
+                let plan = b.current();
+                let w = odd(plan, *id, "stall", &[Status::Defined, Status::InProgress])?;
+                let on = match q {
+                    Some(q) => {
+                        open_question(plan, q)?;
+                        Stall::Question(q)
+                    }
+                    None => Stall::Text(on.clone()),
+                };
+                Ok((Event::Stall { id: *id, on }, ok(format!("{id} STALLED"), w)))
+            })
+        }
+        Cmd::Resume { id, msg } => transition(
+            store,
+            *id,
+            "resume",
+            &[Status::Stalled],
+            "IN_PROGRESS",
+            |id| Event::Resume {
+                id,
+                msg: msg.clone(),
+            },
+        ),
+        Cmd::Done { id, msg } => transition(
+            store,
+            *id,
+            "done",
+            &[Status::Defined, Status::InProgress, Status::Stalled],
+            "DONE",
+            |id| Event::Done {
+                id,
+                msg: msg.clone(),
+            },
+        ),
+        Cmd::Fail { id, reason } => transition(
+            store,
+            *id,
+            "fail",
+            &[Status::Defined, Status::InProgress, Status::Stalled],
+            "FAILED",
+            |id| Event::Fail {
+                id,
+                reason: reason.clone(),
+            },
+        ),
+        Cmd::Cancel { id, reason } => transition(
+            store,
+            *id,
+            "cancel",
+            &[
+                Status::Defined,
+                Status::InProgress,
+                Status::Stalled,
+                Status::Failed,
+            ],
+            "CANCELLED",
+            |id| Event::Cancel {
+                id,
+                reason: reason.clone(),
+            },
+        ),
+        Cmd::Rename { id, title } => {
+            transition(store, *id, "rename", &[], "RENAMED", |id| Event::Rename {
+                id,
+                title: title.clone(),
+            })
+        }
+        Cmd::Delete { id, reason } => {
+            transition(store, *id, "delete", &[], "DELETED", |id| Event::Delete {
+                id,
+                reason: reason.clone(),
+            })
+        }
+        Cmd::Committed { id, sha } => {
+            let sha = match sha {
+                Some(s) => word("SHA", s)?,
+                None => {
+                    if !git::is_repo(cwd) {
+                        return usage("not in a git repository; pass a SHA");
+                    }
+                    git::head_short(cwd).map_or_else(|| usage("no commits yet; pass a SHA"), Ok)?
+                }
+            };
+            let label = format!("COMMITTED {sha}");
+            transition(store, *id, "committed", &[], &label, |id| {
+                Event::Committed {
+                    id,
+                    sha: sha.clone(),
+                }
+            })
+        }
+        Cmd::Pushed { id, target } => {
+            let target = match target {
+                Some(t) => word("target", t)?,
+                None => git::upstream(cwd).map_or_else(
+                    || usage("no upstream; pass REMOTE/BRANCH"),
+                    |u| word("target", &u),
+                )?,
+            };
+            let label = format!("PUSHED {target}");
+            transition(store, *id, "pushed", &[], &label, |id| Event::Pushed {
+                id,
+                target: target.clone(),
+            })
+        }
+        Cmd::Pr { id, pr } => {
+            let pr = word("PR", pr)?;
+            let label = format!("PR {pr}");
+            transition(store, *id, "pr", &[], &label, |id| Event::Pr {
+                id,
+                pr: pr.clone(),
+            })
+        }
+        Cmd::Clean { reason } => store.transact(|b| {
+            let next = b.current().number + 1;
+            Ok((
+                Event::Clean {
+                    reason: reason.clone(),
+                },
+                ok(format!("plan {next} STARTED"), None),
+            ))
+        }),
+        Cmd::Ask { args } => {
+            let (task, text) = match args.as_slice() {
+                [t] => (None, t),
+                [k, t] => (Some(task_arg(k)?), t),
+                _ => return usage("usage: estado ask [TASK] \"question\""),
+            };
+            store.transact(|b| {
+                if let Some(t) = task {
+                    live(b.current(), t)?;
+                }
+                let q = b.alloc_q();
+                Ok((
+                    Event::Ask {
+                        q,
+                        task,
+                        text: text.clone(),
+                    },
+                    ok(q.to_string(), None),
+                ))
+            })
+        }
+        Cmd::Answer { q, summary } => store.transact(|b| {
+            open_question(b.current(), *q)?;
+            Ok((
+                Event::Answer {
+                    q: *q,
+                    summary: summary.clone(),
+                },
+                ok(format!("{q} ANSWERED"), None),
+            ))
+        }),
+        Cmd::Retire { q, why } => store.transact(|b| {
+            open_question(b.current(), *q)?;
+            Ok((
+                Event::Retire {
+                    q: *q,
+                    why: why.clone(),
+                },
+                ok(format!("{q} RETIRED"), None),
+            ))
+        }),
+        Cmd::Decide { args } => {
+            let (text, lead) = match args.split_last() {
+                Some((t, lead)) => (t, lead),
+                None => return usage("usage: estado decide [QID] [TASK] \"decision\""),
+            };
+            let (q, task) = match lead {
+                [] => (None, None),
+                [x] => match x.parse::<QId>() {
+                    Ok(q) => (Some(q), None),
+                    Err(_) => (
+                        None,
+                        Some(
+                            task_arg(x)
+                                .or_else(|_| usage(format!("not a question or task id: {x:?}")))?,
+                        ),
+                    ),
+                },
+                [q, t] => (Some(word_to_q(q)?), Some(task_arg(t)?)),
+                _ => return usage("usage: estado decide [QID] [TASK] \"decision\""),
+            };
+            store.transact(|b| {
+                let plan = b.current();
+                if let Some(q) = q {
+                    known_question(plan, q)?;
+                }
+                if let Some(t) = task {
+                    live(plan, t)?;
+                }
+                let d: DId = b.alloc_d();
+                Ok((
+                    Event::Decide {
+                        d,
+                        q,
+                        task,
+                        text: text.clone(),
+                    },
+                    ok(d.to_string(), None),
+                ))
+            })
+        }
+        other => usage(format!("estado: {other:?} is not a write verb")),
+    }
+}
+
+/// Shared shape of the task verbs: check the id, warn on odd transitions,
+/// write one event and print `<id> <label>`.
+fn transition(
+    store: &Store,
+    id: TaskId,
+    verb: &str,
+    allowed: &[Status],
+    label: &str,
+    make: impl FnOnce(TaskId) -> Event,
+) -> Result<Outcome, CmdError> {
+    store.transact(|b: &Board| {
+        let w = if allowed.is_empty() {
+            live(b.current(), id)?;
+            None
+        } else {
+            odd(b.current(), id, verb, allowed)?
+        };
+        Ok((make(id), ok(format!("{id} {label}"), w)))
+    })
+}

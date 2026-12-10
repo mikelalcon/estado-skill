@@ -1,3 +1,82 @@
-fn main() {
-    println!("estado {}", env!("CARGO_PKG_VERSION"));
+use clap::Parser;
+use estado::cli::{Cli, Cmd};
+use estado::store::{CmdError, Store};
+use estado::{commands, project, registry};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("estado: {e}");
+            ExitCode::from(e.exit_code() as u8)
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<(), CmdError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| CmdError::Io(format!("cannot read current folder: {e}")))?;
+    let cmd = match &cli.cmd {
+        Some(Cmd::Init { path }) => {
+            let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
+            return init(&target);
+        }
+        Some(
+            c @ (Cmd::Status { .. }
+            | Cmd::All
+            | Cmd::Hook { .. }
+            | Cmd::Install(_)
+            | Cmd::Uninstall(_)),
+        ) => {
+            let verb = format!("{c:?}");
+            let verb = verb.split([' ', '(']).next().unwrap_or("").to_lowercase();
+            return Err(CmdError::Usage(format!("{verb} is not implemented yet")));
+        }
+        None => return Err(CmdError::Usage("viewer is not implemented yet".into())),
+        Some(c) => c,
+    };
+    let home = registry::home();
+    let start = cli.project.clone().unwrap_or_else(|| cwd.clone());
+    let root = project::find_root(&start, home.as_deref()).ok_or_else(|| {
+        CmdError::Usage("no estado project here — run `estado init` first".into())
+    })?;
+    let out = commands::run_write(&Store::new(root), cmd, &cwd)?;
+    println!("{}", out.stdout);
+    if let Some(w) = out.warning {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn init(target: &Path) -> Result<(), CmdError> {
+    let home = registry::home();
+    if let Some(h) = &home
+        && let (Ok(a), Ok(b)) = (std::fs::canonicalize(target), std::fs::canonicalize(h))
+        && a == b
+    {
+        return Err(CmdError::Usage(
+            "refusing to init in your home folder (~/.estado is estado's global state)".into(),
+        ));
+    }
+    let root: PathBuf = project::init(target).map_err(|e| {
+        CmdError::Io(format!(
+            "cannot create {}/{}: {e}",
+            target.display(),
+            project::DIR
+        ))
+    })?;
+    println!("estado: initialized {}", root.display());
+    let reg = match &home {
+        Some(h) => registry::add(h, &root)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        None => Err("HOME is not set".into()),
+    };
+    if let Err(e) = reg {
+        eprintln!("warning: could not register project: {e}");
+    }
+    Ok(())
 }

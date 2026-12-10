@@ -1,0 +1,144 @@
+//! Command-line surface (spec 6.1).
+
+use crate::ids::{QId, TaskId};
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "estado",
+    version,
+    about = "Record AI-agent progress as an append-only log"
+)]
+pub struct Cli {
+    /// Project folder (any folder inside the project works)
+    #[arg(short = 'C', global = true, value_name = "PATH")]
+    pub project: Option<PathBuf>,
+    #[command(subcommand)]
+    pub cmd: Option<Cmd>,
+}
+
+#[derive(Args, Debug, Clone, Copy, Default)]
+pub struct InstallArgs {
+    #[arg(long)]
+    pub claude: bool,
+    #[arg(long)]
+    pub codex: bool,
+    #[arg(long)]
+    pub antigravity: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// Create .estado/ and register the project
+    Init {
+        path: Option<PathBuf>,
+    },
+    /// Add a task, or a subtask with PARENT; prints the new id
+    Add {
+        #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[PARENT] TITLE")]
+        args: Vec<String>,
+    },
+    Start {
+        id: TaskId,
+    },
+    /// PCT is 40 or 40%
+    Progress {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        pct: String,
+        #[arg(allow_hyphen_values = true)]
+        msg: String,
+        #[arg(allow_hyphen_values = true)]
+        slow: Option<String>,
+    },
+    /// Stall on an open question (QID) or a free-text reason
+    Stall {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true, value_name = "QID|REASON")]
+        on: String,
+    },
+    Resume {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        msg: Option<String>,
+    },
+    Done {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        msg: Option<String>,
+    },
+    Fail {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        reason: String,
+    },
+    Cancel {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        reason: String,
+    },
+    Rename {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        title: String,
+    },
+    Delete {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
+    },
+    /// Default SHA: current HEAD
+    Committed {
+        id: TaskId,
+        sha: Option<String>,
+    },
+    /// Default target: upstream of the current branch
+    Pushed {
+        id: TaskId,
+        target: Option<String>,
+    },
+    Pr {
+        id: TaskId,
+        pr: String,
+    },
+    /// Archive the current plan and start fresh
+    Clean {
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
+    },
+    /// Ask a question; prints the new id
+    Ask {
+        #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[TASK] TEXT")]
+        args: Vec<String>,
+    },
+    Answer {
+        q: QId,
+        #[arg(allow_hyphen_values = true)]
+        summary: String,
+    },
+    Retire {
+        q: QId,
+        #[arg(allow_hyphen_values = true)]
+        why: String,
+    },
+    /// Record a decision; prints the new id
+    Decide {
+        #[arg(num_args = 1..=3, allow_hyphen_values = true, value_name = "[QID] [TASK] TEXT")]
+        args: Vec<String>,
+    },
+    Status {
+        #[arg(long)]
+        full: bool,
+    },
+    All,
+    #[command(hide = true)]
+    Hook {
+        agent: String,
+        event: String,
+    },
+    Install(InstallArgs),
+    Uninstall(InstallArgs),
+}

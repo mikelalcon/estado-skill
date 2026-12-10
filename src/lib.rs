@@ -1,6 +1,9 @@
+pub mod cli;
 pub mod clock;
+pub mod commands;
 pub mod event;
 pub mod format;
+pub mod git;
 pub mod ids;
 pub mod project;
 pub mod registry;
