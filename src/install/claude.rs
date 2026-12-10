@@ -66,23 +66,26 @@ pub fn quote_exe(exe: &Path) -> String {
     }
 }
 
-fn bad(what: &str) -> String {
+pub(super) fn bad(what: &str) -> String {
     format!("{what} has an unexpected shape")
 }
 
-fn obj<'a>(v: &'a mut Value, what: &str) -> Result<&'a mut Map<String, Value>, String> {
+pub(super) fn obj<'a>(v: &'a mut Value, what: &str) -> Result<&'a mut Map<String, Value>, String> {
     v.as_object_mut().ok_or_else(|| bad(what))
 }
 
 /// The object under `key`, created if missing.
-fn child<'a>(
+pub(super) fn child<'a>(
     m: &'a mut Map<String, Value>,
     key: &str,
 ) -> Result<&'a mut Map<String, Value>, String> {
     obj(m.entry(key).or_insert_with(|| json!({})), key)
 }
 
-fn array<'a>(m: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Vec<Value>, String> {
+pub(super) fn array<'a>(
+    m: &'a mut Map<String, Value>,
+    key: &str,
+) -> Result<&'a mut Vec<Value>, String> {
     m.entry(key)
         .or_insert_with(|| json!([]))
         .as_array_mut()
@@ -102,7 +105,7 @@ fn entry_commands(e: &Value) -> Vec<&str> {
 
 /// Drop estado hook commands from `entries`; entries left without hooks go too.
 /// Returns the index of the first entry that held only estado hooks.
-fn strip_estado(entries: &mut Vec<Value>) -> Option<usize> {
+pub(super) fn strip_estado(entries: &mut Vec<Value>) -> Option<usize> {
     let mut first_pure = None;
     let mut keep = Vec::new();
     for mut e in std::mem::take(entries) {
@@ -137,14 +140,7 @@ fn strip_estado(entries: &mut Vec<Value>) -> Option<usize> {
     first_pure
 }
 
-pub fn apply_edit(edit: &JsonEdit, v: &mut Value) -> Result<(), String> {
-    match edit {
-        JsonEdit::ClaudeInstall { exe } => install(v, exe),
-        JsonEdit::ClaudeUninstall => uninstall(v),
-    }
-}
-
-fn install(v: &mut Value, exe: &Path) -> Result<(), String> {
+pub(super) fn install(v: &mut Value, exe: &Path) -> Result<(), String> {
     let root = obj(v, "settings.json")?;
     let exe = quote_exe(exe);
     let hooks = child(root, "hooks")?;
@@ -171,8 +167,16 @@ fn install(v: &mut Value, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn uninstall(v: &mut Value) -> Result<(), String> {
+pub(super) fn uninstall(v: &mut Value) -> Result<(), String> {
     let root = obj(v, "settings.json")?;
+    strip_hooks(root)?;
+    remove_from(root, "permissions", "allow", ALLOW)?;
+    remove_from(root, "sandbox", "excludedCommands", EXCLUDED)?;
+    Ok(())
+}
+
+/// Remove every estado hook from `root["hooks"]`, dropping what that leaves empty.
+pub(super) fn strip_hooks(root: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(hooks) = root.get_mut("hooks") {
         let hooks = obj(hooks, "hooks")?;
         let mut emptied = Vec::new();
@@ -192,13 +196,11 @@ fn uninstall(v: &mut Value) -> Result<(), String> {
             root.shift_remove("hooks");
         }
     }
-    remove_from(root, "permissions", "allow", ALLOW)?;
-    remove_from(root, "sandbox", "excludedCommands", EXCLUDED)?;
     Ok(())
 }
 
 /// Remove `item` from `root[outer][inner]`, dropping whatever that leaves empty.
-fn remove_from(
+pub(super) fn remove_from(
     root: &mut Map<String, Value>,
     outer: &str,
     inner: &str,

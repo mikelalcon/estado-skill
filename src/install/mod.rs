@@ -1,6 +1,8 @@
 //! `estado install` / `uninstall`: edits the user's agent config, always backed up first.
 
+pub mod antigravity;
 pub mod claude;
+pub mod codex;
 pub mod ops;
 
 use crate::store::CmdError;
@@ -43,7 +45,12 @@ pub fn detect(home: &Path) -> Vec<Target> {
 pub enum JsonEdit {
     ClaudeInstall { exe: PathBuf },
     ClaudeUninstall,
-    // Task 14 adds the codex / antigravity variants.
+    CodexInstall { exe: PathBuf },
+    CodexUninstall,
+    AntigravityHooksInstall { exe: PathBuf },
+    AntigravityHooksUninstall,
+    AntigravityCliAllow,
+    AntigravityCliUnallow,
 }
 
 #[derive(Clone, Debug)]
@@ -55,18 +62,55 @@ pub enum Op {
     RemovePath { path: PathBuf },
 }
 
-/// Ops for a target. Codex and Antigravity arrive in Task 14: nothing to do for them yet.
+impl JsonEdit {
+    fn is_uninstall(&self) -> bool {
+        matches!(
+            self,
+            JsonEdit::ClaudeUninstall
+                | JsonEdit::CodexUninstall
+                | JsonEdit::AntigravityHooksUninstall
+                | JsonEdit::AntigravityCliUnallow
+        )
+    }
+
+    fn apply(&self, v: &mut Value) -> Result<(), String> {
+        match self {
+            JsonEdit::ClaudeInstall { exe } => claude::install(v, exe),
+            JsonEdit::ClaudeUninstall => claude::uninstall(v),
+            JsonEdit::CodexInstall { exe } => codex::install(v, exe),
+            JsonEdit::CodexUninstall => codex::uninstall(v),
+            JsonEdit::AntigravityHooksInstall { exe } => antigravity::hooks_install(v, exe),
+            JsonEdit::AntigravityHooksUninstall => antigravity::hooks_uninstall(v),
+            JsonEdit::AntigravityCliAllow => antigravity::cli_allow(v),
+            JsonEdit::AntigravityCliUnallow => antigravity::cli_unallow(v),
+        }
+    }
+}
+
+/// Follow-up steps the user has to do by hand, printed after a run.
+pub fn notes(t: Target, installing: bool) -> Vec<String> {
+    match t {
+        Target::Claude => Vec::new(),
+        Target::Codex if installing => codex::notes(),
+        Target::Codex => Vec::new(),
+        Target::Antigravity => antigravity::notes(installing),
+    }
+}
+
+/// Ops for a target.
 pub fn install_ops(t: Target, home: &Path, exe: &Path) -> Vec<Op> {
     match t {
         Target::Claude => claude::install_ops(home, exe),
-        Target::Codex | Target::Antigravity => Vec::new(),
+        Target::Codex => codex::install_ops(home, exe),
+        Target::Antigravity => antigravity::install_ops(home, exe),
     }
 }
 
 pub fn uninstall_ops(t: Target, home: &Path) -> Vec<Op> {
     match t {
         Target::Claude => claude::uninstall_ops(home),
-        Target::Codex | Target::Antigravity => Vec::new(),
+        Target::Codex => codex::uninstall_ops(home),
+        Target::Antigravity => antigravity::uninstall_ops(home),
     }
 }
 
@@ -133,6 +177,9 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
                 return Ok(Err(unbalanced(path)));
             }
             let new = ops::remove_block(&old);
+            if new.trim().is_empty() {
+                return Ok(Ok(Plan::Remove { path: path.clone() }));
+            }
             Plan::Write {
                 path: path.clone(),
                 old: Some(old),
@@ -154,14 +201,17 @@ fn plan(op: &Op) -> Result<Result<Plan, String>, CmdError> {
                     }
                 },
             };
-            let uninstalling = matches!(edit, JsonEdit::ClaudeUninstall);
+            let uninstalling = edit.is_uninstall();
             if old.is_none() && uninstalling {
                 return Ok(Ok(Plan::Remove {
                     path: PathBuf::new(),
                 }));
             }
-            if let Err(why) = claude::apply_edit(edit, &mut v) {
+            if let Err(why) = edit.apply(&mut v) {
                 return Ok(Err(format!("{}: {why}; left untouched", path.display())));
+            }
+            if uninstalling && old.is_some() && v.as_object().is_some_and(|o| o.is_empty()) {
+                return Ok(Ok(Plan::Remove { path: path.clone() }));
             }
             let new = match &old {
                 Some(text) if serde_json::from_str::<Value>(text).ok().as_ref() == Some(&v) => {
@@ -272,9 +322,16 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), CmdError> {
             .map(|m| m.permissions().mode() & 0o7777)
             .unwrap_or(0o644),
     );
-    let result = opts
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|_| f.sync_all()));
+    #[cfg(unix)]
+    let mode = fs::metadata(&real).map(|m| m.permissions().mode() & 0o7777);
+    let result = opts.open(&tmp).and_then(|mut f| {
+        // The creation mode is masked by the umask; set the exact original mode.
+        #[cfg(unix)]
+        if let Ok(m) = mode {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(m))?;
+        }
+        f.write_all(content.as_bytes()).and_then(|_| f.sync_all())
+    });
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(io(&tmp, "write", e));

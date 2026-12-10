@@ -169,7 +169,7 @@ fn run_hook(agent: &str, event: &str) {
     }
 }
 
-/// `estado install` / `uninstall`. Codex and Antigravity are not supported until Task 14.
+/// `estado install` / `uninstall`.
 fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdError> {
     let home = registry::home().ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
     let mut targets = Vec::new();
@@ -200,10 +200,6 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
         } else {
             install::uninstall_ops(t, &home)
         };
-        if ops.is_empty() {
-            println!("{}: not supported yet; skipped", t.name());
-            continue;
-        }
         println!("{}:", t.name());
         let report = install::apply(&ops, &home, &stamp, a.dry_run)?;
         for m in &report.messages {
@@ -211,6 +207,11 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
         }
         for e in &report.errors {
             eprintln!("estado: {e}");
+        }
+        if !report.failed && !a.dry_run {
+            for n in install::notes(t, installing) {
+                println!("{n}");
+            }
         }
         failed |= report.failed;
     }
