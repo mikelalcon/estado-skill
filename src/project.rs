@@ -7,7 +7,23 @@ pub const DIR: &str = ".estado";
 /// If `path` is inside a linked git worktree, map it to the same relative
 /// path in the main worktree. Pure filesystem; anything odd returns `path`.
 pub fn main_worktree_path(path: &Path) -> PathBuf {
-    map_worktree(path).unwrap_or_else(|| path.to_path_buf())
+    let path = absolutize(path);
+    map_worktree(&path).unwrap_or(path)
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    match std::env::current_dir() {
+        Ok(cwd) => absolutize_in(path, &cwd),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn absolutize_in(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
 }
 
 fn map_worktree(path: &Path) -> Option<PathBuf> {
@@ -28,9 +44,17 @@ fn map_worktree(path: &Path) -> Option<PathBuf> {
 
 /// Nearest ancestor (of the main-worktree mapping of `start`) holding `.estado/`.
 pub fn find_root(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let mapped = main_worktree_path(start);
+    let start = absolutize(start);
+    let start = fs::canonicalize(&start).unwrap_or(start);
+    let mapped = main_worktree_path(&start);
+    // Stop at `home` in either spelling (as given, or canonical).
+    let homes: Vec<PathBuf> = home
+        .into_iter()
+        .flat_map(|h| [Some(h.to_path_buf()), fs::canonicalize(h).ok()])
+        .flatten()
+        .collect();
     for dir in mapped.ancestors() {
-        if Some(dir) == home {
+        if homes.iter().any(|h| h == dir) {
             return None;
         }
         if dir.join(DIR).is_dir() {
@@ -148,5 +172,43 @@ mod tests {
         assert_eq!(main_worktree_path(&wt.join("sub")), main.join("sub"));
         assert_eq!(find_root(&wt.join("sub"), None), Some(main.clone()));
         assert_eq!(init(&wt).unwrap(), main);
+    }
+
+    #[test]
+    fn find_root_stops_at_symlinked_home() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let real = base.join("real");
+        fs::create_dir_all(real.join("dev/plain")).unwrap();
+        fs::create_dir_all(real.join("dev/p/src")).unwrap();
+        fs::create_dir_all(real.join(".estado")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = init(&real.join("dev/p")).unwrap();
+        for h in [&link, &real] {
+            assert_eq!(find_root(&link.join("dev/plain"), Some(h)), None);
+            assert_eq!(find_root(&real.join("dev/plain"), Some(h)), None);
+            assert_eq!(find_root(&link.join("dev/p/src"), Some(h)), Some(p.clone()));
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_absolutized_against_cwd() {
+        let cwd = Path::new("/a/b");
+        assert_eq!(absolutize_in(Path::new("."), cwd), Path::new("/a/b/."));
+        assert_eq!(absolutize_in(Path::new("x/y"), cwd), Path::new("/a/b/x/y"));
+        assert_eq!(absolutize_in(Path::new("/z"), cwd), Path::new("/z"));
+    }
+
+    #[test]
+    fn find_root_accepts_relative_start() {
+        // cwd is the crate dir under test; build a relative path from it.
+        let cwd = std::env::current_dir().unwrap();
+        let d = tempfile::tempdir_in(&cwd).unwrap();
+        let root = init(&d.path().join("")).unwrap();
+        fs::create_dir_all(root.join("s")).unwrap();
+        let rel = Path::new(d.path().file_name().unwrap()).join("s");
+        assert!(rel.is_relative());
+        assert_eq!(find_root(&rel, None), Some(root));
     }
 }
