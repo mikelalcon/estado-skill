@@ -484,8 +484,9 @@ struct App {
     from_all: bool,
     /// One-line message shown in place of the footer.
     notice: Option<String>,
-    /// Where the open task card came from: screen, scroll, selection, selection index.
-    card_from: Option<(Screen, u16, Option<Target>, usize)>,
+    /// Where the open task card came from: screen, scroll, selection, selection index,
+    /// and the plan the card reads from (pinned, so a new plan does not switch it).
+    card_from: Option<(Screen, u16, Option<Target>, usize, usize)>,
 }
 
 impl App {
@@ -630,6 +631,7 @@ impl App {
         if changed {
             self.reload_board();
             self.reconcile_selection();
+            self.clamp_card_scroll();
             return true;
         }
         if self.last_delivery.elapsed() >= DELIVERY_EVERY {
@@ -637,6 +639,16 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// A live reload may have shrunk the open card: keep its scroll inside it.
+    fn clamp_card_scroll(&mut self) {
+        if let Screen::Card(id) = self.screen {
+            let max = self
+                .card_plan()
+                .map_or(0, |p| card::max_scroll(p, id, &clock::now(), self.area));
+            self.scroll = self.scroll.min(max);
+        }
     }
 
     /// Re-read the log into the board.
@@ -749,7 +761,17 @@ impl App {
         if !matches!(self.screen, Screen::Project | Screen::PastPlan(_)) {
             return;
         }
-        self.card_from = Some((self.screen, self.scroll, self.selected, self.sel_index));
+        let plan = match self.screen {
+            Screen::PastPlan(i) => i,
+            _ => self.last_plan(),
+        };
+        self.card_from = Some((
+            self.screen,
+            self.scroll,
+            self.selected,
+            self.sel_index,
+            plan,
+        ));
         self.screen = Screen::Card(id);
         self.scroll = 0;
     }
@@ -757,7 +779,7 @@ impl App {
     /// Leave the card: same screen, scroll and selection as before.
     fn close_card(&mut self) {
         match self.card_from.take() {
-            Some((screen, scroll, selected, idx)) => {
+            Some((screen, scroll, selected, idx, _)) => {
                 self.screen = screen;
                 self.scroll = scroll;
                 self.selected = selected;
@@ -770,10 +792,7 @@ impl App {
 
     /// The plan the open card reads from.
     fn card_plan(&self) -> Option<&Plan> {
-        let i = match self.card_from {
-            Some((Screen::PastPlan(i), ..)) => i,
-            _ => self.last_plan(),
-        };
+        let i = self.card_from.map_or(self.last_plan(), |c| c.4);
         self.board.plans.get(i)
     }
 
@@ -1722,7 +1741,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
         let l = screen_lines(&app);
-        assert!(l[0].starts_with("1 alpha"), "{l:#?}");
+        assert!(l[0].starts_with("┌ 1 alpha"), "{l:#?}");
         assert!(l.last().unwrap().contains("[Esc] back"), "{l:#?}");
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Esc);
@@ -1747,7 +1766,7 @@ pub(crate) mod tests {
         assert_eq!(app.selected, Some(task(1)));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
-        assert!(screen_lines(&app)[0].starts_with("1 oldtask"));
+        assert!(screen_lines(&app)[0].starts_with("┌ 1 oldtask"));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::PastPlan(0));
         assert_eq!(app.selected, Some(task(1)));
@@ -1762,7 +1781,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         append(&_d, &format!("{T}6+00:00 DELETE_TASK 1\n"));
         app.poll_log();
-        assert!(screen_lines(&app)[0].contains("no longer in this plan"));
+        assert!(screen_lines(&app)[1].contains("no longer in this plan"));
         let tiny = Rect::new(0, 0, 3, 2);
         app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), tiny);
         let mut t = Terminal::new(TestBackend::new(3, 2)).unwrap();
@@ -1771,6 +1790,80 @@ pub(crate) mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::Project);
+    }
+
+    fn long_log() -> String {
+        let mut log = String::from(SEL_LOG);
+        for i in 0..40 {
+            log.push_str(&format!(
+                "2026-01-01T10:{:02}:00+00:00 TASK_PROGRESS 1 {}% \"step {i}\"\n",
+                i + 1,
+                i
+            ));
+        }
+        log
+    }
+
+    #[test]
+    fn card_scrolls_with_j_and_k_and_clamps_after_a_reload() {
+        let (d, mut app) = app_with(&long_log());
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        assert_eq!(app.scroll, 0);
+        let top = screen_lines(&app);
+        assert!(top.iter().any(|l| l.contains("step 0")), "{top:#?}");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.scroll, 2);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.scroll, 1);
+        for _ in 0..200 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert!(app.scroll > 20);
+        let end = screen_lines(&app);
+        assert!(end.iter().any(|l| l.contains("created")), "{end:#?}");
+        // The card shrinks (the task is deleted): scroll is clamped at once.
+        append(&d, &format!("{T}9+00:00 DELETE_TASK 1\n"));
+        assert!(app.poll_log());
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn click_on_the_card_does_not_reach_rows_underneath() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let y = row_of(&app, "alpha");
+        click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        let before = log_text(&d);
+        for y in 0..20 {
+            for x in [1, 4, 30] {
+                click(&mut app, x, y);
+            }
+        }
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        assert_eq!(log_text(&d), before);
+    }
+
+    #[test]
+    fn card_stays_on_its_plan_when_a_new_plan_appears() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let y = row_of(&app, "alpha");
+        click(&mut app, 4, y);
+        append(
+            &d,
+            &format!("{T}5+00:00 CLEAN_TASKS \"fresh\"\n{T}6+00:00 NEW_TASK 1 \"gamma\"\n"),
+        );
+        assert!(app.poll_log());
+        assert_eq!(app.board.plans.len(), 2);
+        let l = screen_lines(&app);
+        assert!(l[0].contains("1 alpha"), "{l:#?}");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
+        assert!(screen_lines(&app).iter().any(|l| l.contains("gamma")));
     }
 
     #[test]

@@ -5,11 +5,17 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::replay::Status;
 
 pub const GLYPHS: &[&str] = &[
-    "⬜", "🔄", "⏳", "✅", "❌", "🚫", "❓", "💾", "🌐", "🔀", "❗", "▶", "💬",
+    "⬜", "🔄", "⏳", "✅", "❌", "🚫", "❓", "💾", "🌐", "🔀", "❗", "▶", "💬", "🐢", "📌",
 ];
 
 /// A recalled question the agent has not been given yet.
 pub const RECALL: &str = "💬";
+
+/// A slow reason on a progress line.
+pub const SLOW: &str = "🐢";
+
+/// A decision.
+pub const DECISION: &str = "📌";
 
 pub fn status(s: Status) -> &'static str {
     match s {
