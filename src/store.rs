@@ -3,7 +3,7 @@ use crate::format::{HEADER, LogLine, parse_all, render_entry};
 use crate::replay::{Board, replay};
 use jiff::ZonedDateTime;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,8 @@ impl Store {
 
     pub fn read(&self) -> Result<Vec<LogLine>, CmdError> {
         let p = self.log_path();
-        match fs::read_to_string(&p) {
-            Ok(t) => Ok(parse_all(&t)),
+        match fs::read(&p) {
+            Ok(b) => Ok(parse_all(&String::from_utf8_lossy(&b))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(CmdError::Io(format!("cannot read {}: {e}", p.display()))),
         }
@@ -112,14 +112,25 @@ impl Store {
         let io = |e: std::io::Error| CmdError::Io(format!("cannot write {}: {e}", p.display()));
         let existed = p.exists();
         let mut file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .open(&p)
             .map_err(io)?;
         let mut data = String::new();
-        if !existed || file.metadata().map_err(io)?.len() == 0 {
+        let len = file.metadata().map_err(io)?.len();
+        if !existed || len == 0 {
             data.push_str(HEADER);
             data.push('\n');
+        } else {
+            // A log whose last line has no newline (hand edit, torn write):
+            // finish that line first so the new event is not glued onto it.
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::Start(len - 1)).map_err(io)?;
+            file.read_exact(&mut last).map_err(io)?;
+            if last[0] != b'\n' {
+                data.push('\n');
+            }
         }
         for line in &lines {
             data.push_str(line);
@@ -183,6 +194,46 @@ mod tests {
         );
         assert_eq!(text.lines().count(), 2);
         assert_eq!(store.read().unwrap().len(), 2);
+    }
+
+    fn add_task(store: &Store, title: &str) -> String {
+        store
+            .transact(|b| {
+                let id = b.alloc_task(None);
+                Ok((
+                    Event::NewTask {
+                        id: id.clone(),
+                        title: title.into(),
+                    },
+                    id.to_string(),
+                ))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_final_newline_does_not_glue_or_reuse_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(crate::project::init(d.path()).unwrap());
+        assert_eq!(add_task(&store, "a"), "1");
+        assert_eq!(add_task(&store, "b"), "2");
+        let t = std::fs::read_to_string(store.log_path()).unwrap();
+        std::fs::write(store.log_path(), t.trim_end_matches('\n')).unwrap();
+        assert_eq!(add_task(&store, "c"), "3");
+        assert_eq!(add_task(&store, "d"), "4");
+        assert_eq!(store.board().unwrap().current().visible_tasks().len(), 4);
+    }
+
+    #[test]
+    fn invalid_utf8_byte_does_not_break_reads_or_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(crate::project::init(d.path()).unwrap());
+        add_task(&store, "a");
+        let mut bytes = std::fs::read(store.log_path()).unwrap();
+        bytes.extend_from_slice(b"2026-12-10T15:12:03+00:00 NEW_TASK 2 \"caf\xff\"\n");
+        std::fs::write(store.log_path(), bytes).unwrap();
+        assert_eq!(add_task(&store, "c"), "3");
+        assert!(store.read().is_ok());
     }
 
     #[test]

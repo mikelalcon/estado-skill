@@ -46,10 +46,10 @@ pub fn summarize(root: &Path) -> ProjectSummary {
         missing: true,
     };
     let path = root.join(crate::project::DIR).join("log");
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return s;
     };
-    let board = replay(&parse_all(&text));
+    let board = replay(&parse_all(&String::from_utf8_lossy(&bytes)));
     let plan = board.current();
     s.missing = false;
     s.open_q = plan.open_questions().len();
