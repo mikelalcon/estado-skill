@@ -148,3 +148,38 @@ fn import_accepts_detail_events() {
     assert_eq!(t.description.as_deref(), Some("brief\nmore"));
     assert_eq!(t.context.len(), 1);
 }
+
+#[test]
+fn handoff_prints_brief_and_scopes_to_a_task() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["detail", "on"]);
+    ok(&root, &home, &["add", "Parser"]);
+    ok(&root, &home, &["add", "1", "Lexer"]);
+    ok(&root, &home, &["describe", "1", "Parse it.\nNo allocs."]);
+    ok(&root, &home, &["context", "1.1", "lexer done"]);
+    let all = ok(&root, &home, &["handoff"]);
+    assert!(all.starts_with("# Handoff: "), "{all}");
+    assert!(all.contains("Parse it.\nNo allocs."));
+    assert!(all.contains("lexer done"));
+    assert!(all.contains("Generated 2026-12-10 15:12."));
+    let one = ok(&root, &home, &["handoff", "1.1"]);
+    assert!(one.contains("task 1.1") && one.contains("lexer done"));
+    assert!(!one.contains("No allocs."));
+    // -C works from another folder
+    let o = estado(&home, &home)
+        .args(["-C", root.to_str().unwrap(), "handoff"])
+        .assert()
+        .success();
+    assert!(String::from_utf8_lossy(&o.get_output().stdout).contains("# Handoff"));
+}
+
+#[test]
+fn handoff_unknown_id_or_no_project_exits_2() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "A"]);
+    run(&root, &home, &["handoff", "9"]).code(2);
+    ok(&root, &home, &["delete", "1"]);
+    run(&root, &home, &["handoff", "1"]).code(2);
+    let d = tempfile::tempdir().unwrap();
+    run(d.path(), &home, &["handoff"]).code(2);
+}

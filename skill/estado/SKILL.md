@@ -55,6 +55,7 @@ estado detail on|off ["reason"]           switch detail mode
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status                             compact summary; --full for everything
+estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
 estado wait                               background only, see "Questions the user recalls"
 ```
 
@@ -105,6 +106,8 @@ then shows DETAIL ON, and the session-start summary reminds you.
   gotchas, how to verify. Notes are kept in order; write what a newcomer needs, not a diary.
 - Up to 16 KiB per text. Never put secrets in either.
 - When backfilling in detail mode, include `TASK_DESCRIBED` / `TASK_CONTEXT` lines.
+- `estado handoff [ID]` prints the brief to give another agent or a subagent (`estado handoff 9.2`
+  output works as a subagent's prompt); it works with detail mode off too.
 
 ## Questions the user recalls from the viewer
 The user can click an open question in the viewer to have you ask it again. Only if your

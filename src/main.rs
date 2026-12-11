@@ -3,7 +3,7 @@ use estado::cli::{Cli, Cmd};
 use estado::install::{self, Target};
 use estado::store::{CmdError, Store};
 use estado::tui::project::Start;
-use estado::{clock, commands, git, hook, import, project, registry, status, tui};
+use estado::{clock, commands, git, handoff, hook, import, project, registry, status, tui};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -59,6 +59,20 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
     })?;
     if let Cmd::Status { full } = cmd {
         return print_status(&root, *full, home);
+    }
+    if let Cmd::Handoff { id } = cmd {
+        let board = Store::new(root.clone()).board()?;
+        if let Some(id) = id
+            && !handoff::exists(&board, *id)
+        {
+            return Err(CmdError::Usage(format!("no such task: {id}")));
+        }
+        let now = clock::now().timestamp();
+        sayn!(
+            "{}",
+            handoff::render(&board, &project::name(&root), *id, now)
+        );
+        return Ok(());
     }
     if let Cmd::Import { file, note } = cmd {
         // A missing or unreadable input file is bad input, not a write failure.

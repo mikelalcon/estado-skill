@@ -182,6 +182,7 @@ estado no-commit 9.1 ["why"]              this work needs no commit
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
+estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
 estado recall Q3                          what a viewer click does: ask Q3 again in the agent's chat
 estado wait                               background only: delivers recalled questions (Claude Code)
 estado all                                viewer on all projects

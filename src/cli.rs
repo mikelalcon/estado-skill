@@ -178,6 +178,10 @@ pub enum Cmd {
         #[arg(long)]
         full: bool,
     },
+    /// Print a Markdown brief for another agent: the whole plan, or one task (ID)
+    Handoff {
+        id: Option<TaskId>,
+    },
     All,
     #[command(hide = true)]
     Hook {
