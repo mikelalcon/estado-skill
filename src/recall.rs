@@ -17,12 +17,23 @@ pub enum Waited {
     AlreadyRunning,
     /// The agent that started us is gone; nothing was delivered.
     Orphaned,
+    /// estado was reinstalled while waiting: this (old) program may not read what the new
+    /// one writes, so it stops and asks to be started again.
+    Updated,
 }
 
 /// Printed after the delivered questions, where the agent acts on them.
 pub fn restart_line(root: &std::path::Path) -> String {
     format!(
         "First start `estado -C {} wait` in the background again, then ask.",
+        crate::proc::shell_quote(&root.display().to_string())
+    )
+}
+
+/// Printed when estado was updated while waiting.
+pub fn updated_line(root: &std::path::Path) -> String {
+    format!(
+        "estado was updated. Start `estado -C {} wait` in the background again.",
         crate::proc::shell_quote(&root.display().to_string())
     )
 }
@@ -207,17 +218,40 @@ pub fn wait(store: &Store, poll: Duration) -> Result<Waited, CmdError> {
     // Orphaned: the parent changed or died, or the agent above it is gone.
     // (Under Claude Code the parent is a shell wrapper that outlives the
     // agent, so the parent pid alone never changes.)
-    let out = wait_with(store, poll, || {
+    let orphaned = || {
         parent <= 1
             || crate::proc::parent() != parent
             || !crate::proc::alive(parent)
             || !crate::proc::alive(agent)
-    })?;
+    };
+    let exe = exe_stamp();
+    let updated = || exe.is_some() && exe_stamp() != exe;
+    let out = wait_until(store, poll, orphaned, updated)?;
     drop(reg);
-    Ok(if out.is_empty() {
-        Waited::Orphaned
-    } else {
+    Ok(out)
+}
+
+/// The running program file's size and modification time; a reinstall changes it.
+fn exe_stamp() -> Stamp {
+    let path = std::env::current_exe().ok()?;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+}
+
+/// `wait_with`, ending also when `updated` says this program was replaced.
+pub fn wait_until(
+    store: &Store,
+    poll: Duration,
+    orphaned: impl Fn() -> bool,
+    updated: impl Fn() -> bool,
+) -> Result<Waited, CmdError> {
+    let out = wait_with(store, poll, || orphaned() || updated())?;
+    Ok(if !out.is_empty() {
         Waited::Delivered(out)
+    } else if updated() {
+        Waited::Updated
+    } else {
+        Waited::Orphaned
     })
 }
 
@@ -257,6 +291,25 @@ pub fn wait_with(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn an_update_ends_the_wait_without_delivering() {
+        let (_d, store) = setup();
+        let polls = Cell::new(0);
+        let out = wait_until(
+            &store,
+            Duration::from_millis(1),
+            || false,
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 2
+            },
+        )
+        .unwrap();
+        assert_eq!(out, Waited::Updated);
+        let out = wait_until(&store, Duration::from_millis(1), || true, || false).unwrap();
+        assert_eq!(out, Waited::Orphaned);
+    }
 
     fn setup() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();

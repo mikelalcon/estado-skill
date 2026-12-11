@@ -97,6 +97,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
                 say!("{}", estado::recall::restart_line(&shown_root));
             }
             Waited::AlreadyRunning => say!("{}", estado::recall::ALREADY_RUNNING),
+            Waited::Updated => say!("{}", estado::recall::updated_line(&shown_root)),
             Waited::Orphaned => {}
         }
         return Ok(());

@@ -132,7 +132,7 @@ most 100 characters): it shows under the project's name in `estado all` and afte
 on the project screen. Until a project has one, the session-start summary asks for it.
 
 The Recent window lists the latest events of the current plan, newest first, with how
-long ago each happened. It shows 10 by default: `estado --recent 5` shows 5,
+long ago each happened. It keeps the last 20 by default: `estado --recent 5` keeps 5,
 `estado --recent 0` hides it (it also works as `estado --recent 5 all`). The Questions and
 Decisions windows appear when there is something in them. Small windows shrink first, so
 the task list always keeps room. The timeline (`t`) colors each event by kind: green done, cyan
