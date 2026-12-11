@@ -116,6 +116,10 @@ pub enum Event {
     DetailOff {
         reason: Option<String>,
     },
+    /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
+    About {
+        text: String,
+    },
     /// Written by `estado import` only: history after this line is reconstructed.
     BackfillStart {
         note: String,
@@ -161,6 +165,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "SUBTASK_CONTEXT",
     "DETAIL_ON",
     "DETAIL_OFF",
+    "PROJECT_ABOUT",
     "CLEAN_TASKS",
     "OPEN_QUESTION",
     "QUESTION_ANSWERED",
@@ -210,6 +215,7 @@ impl Event {
             Event::Context { id, .. } => pick(id, "TASK_CONTEXT", "SUBTASK_CONTEXT"),
             Event::DetailOn { .. } => "DETAIL_ON",
             Event::DetailOff { .. } => "DETAIL_OFF",
+            Event::About { .. } => "PROJECT_ABOUT",
             Event::Clean { .. } => "CLEAN_TASKS",
             Event::Ask { .. } => "OPEN_QUESTION",
             Event::Answer { .. } => "QUESTION_ANSWERED",
@@ -241,6 +247,7 @@ impl Event {
                 opt_text(&mut v, reason);
                 v
             }
+            Event::About { text: t } => vec![text(t)],
             Event::Start { id } => vec![word(id)],
             Event::Progress { id, pct, msg, slow } => {
                 let mut v = vec![word(id), word(format!("{pct}%")), text(msg)];
@@ -394,6 +401,7 @@ impl Event {
             "DETAIL_OFF" => Event::DetailOff {
                 reason: a.opt_text(),
             },
+            "PROJECT_ABOUT" => Event::About { text: a.text()? },
             "CLEAN_TASKS" => Event::Clean {
                 reason: a.opt_text(),
             },

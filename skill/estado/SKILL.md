@@ -29,6 +29,7 @@ At session start you may get an estado summary injected by a hook. If not, run
 
 ```
 estado init [--detail]                    start the log in the current folder
+estado about "what is being built"        one line, max 100 characters (latest wins)
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1
@@ -79,6 +80,8 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 
 ## Rules
 
+- Right after `estado init`, or when the summary says there is no description: `estado about`,
+  one line on what is being built. Run it again when your understanding changes.
 - Log the plan as soon as it exists: one `add` per task, subtasks under their parent.
 - Log every transition when it happens, not in a batch at the end: start, progress at
   meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.

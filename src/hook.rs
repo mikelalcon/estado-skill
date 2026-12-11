@@ -125,6 +125,9 @@ pub fn prompt_json(agent: Agent, context: &str) -> String {
 /// Added to the session-start summary when detail mode is on.
 const DETAIL_HINT: &str = "Detail mode is on: give every task a brief with estado describe ID \"...\", and after each meaningful step record what changed, why, what's left and what to watch out for with estado context ID \"...\".";
 
+/// Added to the session-start summary while the project has no description.
+const ABOUT_HINT: &str = "This project has no description yet. Once you know what it is, run estado about \"...\" with one line (max 100 characters) saying what is being built, and run it again when your understanding changes.";
+
 /// What the Claude session-start summary tells the agent about `estado wait`.
 fn wait_hint(root: &Path, source: Option<&str>) -> String {
     let mut h = format!(
@@ -304,6 +307,9 @@ pub fn run(
             let mut ctx = status::render(&board, &project::name(&root), &opts);
             if let Some(w) = warning {
                 ctx = format!("{w}\n{ctx}");
+            }
+            if board.about.is_none() {
+                ctx.push_str(&format!("\n{ABOUT_HINT}"));
             }
             if board.detail {
                 ctx.push_str(&format!("\n{DETAIL_HINT}"));

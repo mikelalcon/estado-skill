@@ -187,6 +187,10 @@ fn render_in(
         Some(i) => out.push(format!("# Handoff: {project}, task {i}")),
     }
     out.push(String::new());
+    if let Some(a) = &board.about {
+        out.push(format!("What this project is: {}", quote(a)));
+        out.push(String::new());
+    }
     let (done, total) = plan.counts();
     out.push(format!(
         "Plan {}, {done}/{total} done. Generated {}.",

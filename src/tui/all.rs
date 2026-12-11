@@ -30,6 +30,8 @@ pub struct ProjectSummary {
     pub stalled: usize,
     pub last: Option<jiff::Timestamp>,
     pub missing: bool,
+    /// The project's one-line description, if an agent wrote one.
+    pub about: Option<String>,
 }
 
 /// `missing` when `.estado/log` can't be read.
@@ -44,6 +46,7 @@ pub fn summarize(root: &Path) -> ProjectSummary {
         stalled: 0,
         last: None,
         missing: true,
+        about: None,
     };
     let path = root.join(crate::project::DIR).join("log");
     let Ok(bytes) = std::fs::read(path) else {
@@ -62,6 +65,7 @@ pub fn summarize(root: &Path) -> ProjectSummary {
         }
     }
     s.last = board.last_at;
+    s.about = board.about.clone();
     s
 }
 
@@ -116,9 +120,15 @@ fn row_text(r: &ProjectSummary, q_w: usize, name_w: usize, now: jiff::Timestamp)
     s
 }
 
-/// First visible row so the selection stays on screen.
-fn offset(selected: usize, height: usize) -> usize {
-    (selected + 1).saturating_sub(height.max(1))
+/// The first entry to draw so the selected entry, all of its lines when they fit, is on
+/// screen; `heights` are the entries' line counts.
+fn first_visible(heights: &[usize], selected: usize, height: usize) -> usize {
+    let sel = selected.min(heights.len().saturating_sub(1));
+    let mut start = 0;
+    while start < sel && heights[start..=sel].iter().sum::<usize>() > height {
+        start += 1;
+    }
+    start
 }
 
 pub fn render_all(
@@ -173,13 +183,14 @@ pub fn render_all_with(
             DIM,
         )]
     } else {
-        rows.iter()
+        // Descriptions start under the project names.
+        let indent = " ".repeat(q_w + 2);
+        let entries: Vec<Vec<Line>> = rows
+            .iter()
             .enumerate()
-            .skip(offset(selected, h))
-            .take(h)
             .map(|(i, r)| {
                 let text = fit(&row_text(r, q_w, name_w, now), w);
-                if i == selected {
+                let first = if i == selected {
                     let st = if r.open_q > 0 {
                         SELECTED.patch(HEAD)
                     } else {
@@ -192,8 +203,25 @@ pub fn render_all_with(
                     Line::styled(text, DIM)
                 } else {
                     Line::raw(text)
+                };
+                let mut entry = vec![first];
+                if let Some(a) = &r.about {
+                    let text = fit(&format!("{indent}{a}"), w);
+                    entry.push(if i == selected {
+                        Line::styled(pad(&text, w), SELECTED.patch(DIM))
+                    } else {
+                        Line::styled(text, DIM)
+                    });
                 }
+                entry
             })
+            .collect();
+        let heights: Vec<usize> = entries.iter().map(Vec::len).collect();
+        entries
+            .into_iter()
+            .skip(first_visible(&heights, selected, h))
+            .flatten()
+            .take(h)
             .collect()
     };
     f.render_widget(Paragraph::new(lines), parts[1]);
@@ -253,6 +281,51 @@ pub(crate) mod tests {
         assert_eq!(rows[0].open_q, 2);
         assert_eq!((rows[0].active, rows[0].stalled), (1, 0));
         assert!(rows[3].missing && !rows[0].missing);
+    }
+
+    #[test]
+    fn description_shows_dim_under_its_project() {
+        let d = tempfile::tempdir().unwrap();
+        let about = "2026-12-10T15:20:00+00:00 PROJECT_ABOUT \"A voxel RPG for the family\"\n";
+        let b = project(d.path(), "B", Some(&format!("{B}{about}")));
+        let c = project(d.path(), "C", Some(C));
+        let mut rows = vec![summarize(&b), summarize(&c)];
+        sort(&mut rows);
+        assert_eq!(rows[0].about.as_deref(), Some("A voxel RPG for the family"));
+        assert_eq!(rows[1].about, None);
+        let now: jiff::Timestamp = "2026-12-10T15:30:00Z".parse().unwrap();
+        let mut t = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        t.draw(|f| render_all(f, f.area(), &rows, 1, now)).unwrap();
+        let buf = t.backend().buffer();
+        let l = super::super::project::tests::lines(buf);
+        assert!(l[1].starts_with("B "), "{l:#?}");
+        assert_eq!(l[2], "  A voxel RPG for the family", "{l:#?}");
+        assert_eq!(buf[(2, 2)].fg, Color::DarkGray);
+        assert!(l[3].starts_with("C "), "C has no description line: {l:#?}");
+        assert!(l[4].is_empty(), "{l:#?}");
+    }
+
+    #[test]
+    fn selection_keeps_two_line_entries_in_view() {
+        let d = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (0..6)
+            .map(|i| {
+                let log = format!(
+                    "2026-12-10T15:0{i}:00+00:00 NEW_TASK 1 \"t\"\n\
+2026-12-10T15:0{i}:30+00:00 PROJECT_ABOUT \"about p{i}\"\n"
+                );
+                summarize(&project(d.path(), &format!("p{i}"), Some(&log)))
+            })
+            .collect();
+        let now: jiff::Timestamp = "2026-12-10T15:30:00Z".parse().unwrap();
+        // 7 rows: title, 5 list rows, footer. The last entry needs both its lines.
+        let mut t = Terminal::new(TestBackend::new(60, 7)).unwrap();
+        t.draw(|f| render_all(f, f.area(), &rows, 5, now)).unwrap();
+        let l = super::super::project::tests::lines(t.backend().buffer());
+        // p3's two lines would not fit with p4 and p5, so the list starts at p4.
+        assert!(l[1].starts_with("p4 ") && l[2] == "  about p4", "{l:#?}");
+        assert!(l[3].starts_with("p5 "), "{l:#?}");
+        assert_eq!(l[4], "  about p5", "{l:#?}");
     }
 
     #[test]

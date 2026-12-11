@@ -119,7 +119,9 @@ viewer marks those lines as reconstructed.
 ## Viewer
 
 `estado` opens the viewer for the current project. `estado all` opens the list of all
-registered projects.
+registered projects. Agents give each project a one-line description (`estado about`, at
+most 100 characters): it shows under the project's name in `estado all` and after the name
+on the project screen. Until a project has one, the session-start summary asks for it.
 
 The RECENT panel at the bottom lists the latest events of the current plan, newest first,
 with how long ago each happened. It shows 10 by default, never takes more than a third
@@ -171,6 +173,7 @@ The agent runs these itself. You can too. `add`, `ask` and `decide` print the ne
 
 ```
 estado init                               start the log in the current folder
+estado about "what is being built"        the project's one-line description (max 100 characters)
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1

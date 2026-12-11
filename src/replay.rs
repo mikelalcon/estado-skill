@@ -104,6 +104,8 @@ pub struct Board {
     pub last_at: Option<Ts>,
     /// Detail mode: a project setting, it survives `CLEAN_TASKS`.
     pub detail: bool,
+    /// What the project is, in one line (latest `PROJECT_ABOUT`); survives `CLEAN_TASKS`.
+    pub about: Option<String>,
     max_task: u32,
     max_sub: HashMap<u32, u32>,
     max_q: u32,
@@ -363,7 +365,7 @@ impl Plan {
             Event::Context { id, text } => {
                 self.with_task(*id, at, |t| t.context.push((at, text.clone())))
             }
-            Event::DetailOn { .. } | Event::DetailOff { .. } => {}
+            Event::DetailOn { .. } | Event::DetailOff { .. } | Event::About { .. } => {}
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
                 if self.questions.contains_key(q) {
@@ -456,6 +458,7 @@ impl Board {
             plans: vec![Plan::new(1, None)],
             last_at: None,
             detail: false,
+            about: None,
             max_task: 0,
             max_sub: HashMap::new(),
             max_q: 0,
@@ -515,6 +518,7 @@ impl Board {
         match event {
             Some(Event::DetailOn { .. }) => self.detail = true,
             Some(Event::DetailOff { .. }) => self.detail = false,
+            Some(Event::About { text }) => self.about = Some(text),
             Some(Event::BackfillStart { .. }) => self.in_backfill = true,
             Some(Event::BackfillEnd { .. }) => self.in_backfill = false,
             Some(Event::Clean { reason }) => {

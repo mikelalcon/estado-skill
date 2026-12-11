@@ -17,6 +17,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::all::{self, ProjectSummary};
+use super::colors::styled;
 use super::glyphs::{self, ago, fit};
 use super::{card, plans, recent, timeline};
 use crate::cli::Cmd;
@@ -530,7 +531,18 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         title.push_str(" · detail");
     }
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
-    f.render_widget(Paragraph::new(row(&title, &right, w, HEAD)), rows[0]);
+    let head = match &v.board.about {
+        Some(about) => {
+            // The description follows the name, dim, and is what gets cut.
+            let mut line = row(&format!("{title} · {about}"), &right, w, HEAD);
+            let left = line.spans.remove(0).content.into_owned();
+            let parts = styled(left, &[(title.len(), HEAD)], DIM);
+            line.spans.splice(0..0, parts.spans);
+            line
+        }
+        None => row(&title, &right, w, HEAD),
+    };
+    f.render_widget(Paragraph::new(head), rows[0]);
 
     f.render_widget(
         Paragraph::new(questions.into_iter().map(shown).collect::<Vec<_>>()),
@@ -2192,6 +2204,31 @@ pub(crate) mod tests {
         assert_eq!(h - tasks, 3, "{l:#?}");
         assert!(l[tasks + 1].contains("task1"), "{l:#?}");
         assert_eq!(l.len() - 1 - h, 5, "{l:#?}");
+    }
+
+    #[test]
+    fn title_row_shows_the_project_description_dim() {
+        let log = "# estado log v1\n\
+2026-12-10T10:00:00+00:00 NEW_TASK 1 \"alpha\"\n\
+2026-12-10T10:01:00+00:00 PROJECT_ABOUT \"A voxel RPG for the family\"\n";
+        let (_d, app) = app_with(log);
+        let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let l = lines(buf);
+        let at = l[0]
+            .find(" · A voxel RPG for the family")
+            .expect("description");
+        assert!(l[0].starts_with("estado · "), "{l:#?}");
+        assert!(l[0].ends_with("0/1"), "the progress bar stays: {l:#?}");
+        let x = l[0][..at].width() as u16 + 3;
+        assert_eq!(buf[(x, 0)].fg, Color::DarkGray);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
+        // A narrow window cuts the description, not the bar.
+        let mut t = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(l[0].contains('…') && l[0].ends_with("0/1"), "{l:#?}");
     }
 
     #[test]

@@ -313,6 +313,7 @@ pub(crate) fn phrase(e: &Event) -> Option<String> {
         Context { .. } => "context added".into(),
         DetailOn { .. } => "detail mode on".into(),
         DetailOff { .. } => "detail mode off".into(),
+        About { text } => format!("project description: {text}"),
         _ => return None,
     })
 }

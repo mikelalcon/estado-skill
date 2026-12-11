@@ -134,6 +134,11 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
+    /// Set the project's one-line description (max 100 characters; latest wins)
+    About {
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Turn detail mode on or off for this project
     Detail {
         state: DetailState,

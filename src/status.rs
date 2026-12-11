@@ -161,6 +161,9 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         "estado · {name} · plan {} · {done}/{total} done",
         plan.number
     )];
+    if let Some(a) = &board.about {
+        head.push(format!("ABOUT {}", quote(a)));
+    }
     if board.detail {
         head.push("DETAIL ON".to_string());
     }

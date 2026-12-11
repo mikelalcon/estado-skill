@@ -10,7 +10,9 @@ use crate::event::Event;
 pub fn event_color(ev: &Event) -> Option<Color> {
     use Event::*;
     Some(match ev {
-        NewTask { .. } | Rename { .. } | Described { .. } | Context { .. } => return None,
+        NewTask { .. } | Rename { .. } | Described { .. } | Context { .. } | About { .. } => {
+            return None;
+        }
         Start { .. } | Progress { .. } | Resume { .. } => Color::Cyan,
         Done { .. } => Color::Green,
         Stall { .. } => Color::Yellow,

@@ -81,6 +81,9 @@ fn known_question(plan: &Plan, q: QId) -> Result<(), CmdError> {
 /// Longest description or context text, in bytes.
 pub const MAX_TEXT: usize = 16 * 1024;
 
+/// Longest project description, in characters: it has to fit one screen row.
+pub const MAX_ABOUT: usize = 100;
+
 /// The one validator for an event against the board: the same rules for the
 /// write verbs and for `estado import`. `Ok(Some(w))` is a warning for an odd
 /// transition; `Err` is a rejection.
@@ -168,6 +171,21 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             if let Some(t) = task {
                 live(plan, *t)?;
+            }
+            None
+        }
+        Event::About { text } => {
+            let n = text.chars().count();
+            if text.trim().is_empty() {
+                return usage("the description is empty");
+            }
+            if text.contains(char::is_control) {
+                return usage("the description must be one line");
+            }
+            if n > MAX_ABOUT {
+                return usage(format!(
+                    "the description is too long: {n} characters, max {MAX_ABOUT}"
+                ));
             }
             None
         }
@@ -344,6 +362,16 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 format!("DETAIL {}", if on { "ON" } else { "OFF" }),
                 None,
             ))
+        }
+        Cmd::About { text } => {
+            let now = crate::clock::now();
+            store.transact_opt_at(&now, |b| {
+                let ev = Event::About { text: text.clone() };
+                check(b, &ev)?;
+                // The same text again: nothing to write.
+                Ok((b.about.as_deref() != Some(text.as_str())).then_some(ev))
+            })?;
+            Ok(ok("ABOUT SET".to_string(), None))
         }
         Cmd::Clean { reason } => store.transact(|b| {
             let next = b.current().number + 1;
