@@ -190,6 +190,7 @@ The agent runs these itself. You can too. `add`, `ask` and `decide` print the ne
 ```
 estado init                               start the log in the current folder
 estado about "what is being built"        the project's one-line description (max 100 characters)
+estado message focus|idea "text"          tell the agent to change course, or give it an idea to plan
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1

@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::event::{Event, Stall};
+use crate::event::{Event, MsgKind, Stall};
 use crate::format::{LogLine, render_entry};
-use crate::ids::{DId, QId, TaskId};
+use crate::ids::{DId, MId, QId, TaskId};
 
 type Ts = jiff::Timestamp;
 
@@ -110,6 +110,17 @@ pub struct Plan {
     pub timeline: Vec<TimelineItem>,
 }
 
+/// A message from the user to the agent.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub m: MId,
+    pub kind: MsgKind,
+    pub text: String,
+    pub from: Option<String>,
+    pub at: Ts,
+    pub delivered: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Board {
     pub plans: Vec<Plan>,
@@ -118,6 +129,9 @@ pub struct Board {
     pub detail: bool,
     /// What the project is, in one line (latest `PROJECT_ABOUT`); survives `CLEAN_TASKS`.
     pub about: Option<String>,
+    /// Messages from the user to the agent, by id; they survive `CLEAN_TASKS`.
+    pub messages: BTreeMap<MId, Message>,
+    max_m: u32,
     max_task: u32,
     max_sub: HashMap<u32, u32>,
     max_q: u32,
@@ -268,6 +282,15 @@ impl Board {
         QId(self.max_q + 1)
     }
 
+    pub fn alloc_m(&self) -> MId {
+        MId(self.max_m + 1)
+    }
+
+    /// Messages not delivered to an agent yet, in id order.
+    pub fn pending_messages(&self) -> Vec<&Message> {
+        self.messages.values().filter(|m| !m.delivered).collect()
+    }
+
     pub fn alloc_d(&self) -> DId {
         DId(self.max_d + 1)
     }
@@ -381,7 +404,11 @@ impl Plan {
             Event::Context { id, text } => {
                 self.with_task(*id, at, |t| t.context.push((at, text.clone())))
             }
-            Event::DetailOn { .. } | Event::DetailOff { .. } | Event::About { .. } => {}
+            Event::DetailOn { .. }
+            | Event::DetailOff { .. }
+            | Event::About { .. }
+            | Event::Message { .. }
+            | Event::MessageDelivered { .. } => {}
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
                 if self.questions.contains_key(q) {
@@ -510,6 +537,8 @@ impl Board {
             last_at: None,
             detail: false,
             about: None,
+            messages: BTreeMap::new(),
+            max_m: 0,
             max_task: 0,
             max_sub: HashMap::new(),
             max_q: 0,
@@ -570,6 +599,27 @@ impl Board {
             Some(Event::DetailOn { .. }) => self.detail = true,
             Some(Event::DetailOff { .. }) => self.detail = false,
             Some(Event::About { text }) => self.about = Some(text),
+            Some(Event::Message {
+                m,
+                kind,
+                text,
+                from,
+            }) => {
+                self.max_m = self.max_m.max(m.0);
+                self.messages.entry(m).or_insert(Message {
+                    m,
+                    kind,
+                    text,
+                    from,
+                    at: entry.at,
+                    delivered: false,
+                });
+            }
+            Some(Event::MessageDelivered { m }) => {
+                if let Some(x) = self.messages.get_mut(&m) {
+                    x.delivered = true;
+                }
+            }
             Some(Event::BackfillStart { .. }) => self.in_backfill = true,
             Some(Event::BackfillEnd { .. }) => self.in_backfill = false,
             Some(Event::Clean { reason }) => {

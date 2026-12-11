@@ -83,6 +83,24 @@ pub struct QId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DId(pub u32);
 
+/// A message id such as `M3` (`m3` is accepted on input).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MId(pub u32);
+
+impl FromStr for MId {
+    type Err = ParseIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_prefixed(s, 'M').map(MId)
+    }
+}
+
+impl fmt::Display for MId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "M{}", self.0)
+    }
+}
+
 fn parse_prefixed(s: &str, prefix: char) -> Result<u32, ParseIdError> {
     let mut chars = s.chars();
     match chars.next() {

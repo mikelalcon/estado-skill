@@ -28,6 +28,7 @@ pub fn event_color(ev: &Event) -> Option<Color> {
         | Why { .. }
         | Priority { .. } => Color::Magenta,
         Decide { .. } | DecisionAlt { .. } => Color::LightMagenta,
+        Message { .. } | MessageDelivered { .. } => Color::LightCyan,
         Committed { .. } | NoCommit { .. } | Pushed { .. } | Pr { .. } => Color::LightBlue,
         Session { .. }
         | DetailOn { .. }

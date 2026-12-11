@@ -129,6 +129,13 @@ they want instead).
 Other agents: don't run `estado wait`; a recalled question arrives with the user's next
 message, in the same form. `estado status` marks a recalled question as RECALLED until then.
 
+## Messages from the user
+
+The user can message you from the viewer (delivered like a recalled question). Treat it
+like a message in your chat: finish what you are doing right now, then act on it.
+A focus message changes what you work on next: say in one line what you will do. An idea
+is something to plan: add tasks and subtasks, ask what you need, then carry on.
+
 ## Talking to the user
 
 The log-line format belongs to the log file. In chat, write normally:

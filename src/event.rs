@@ -1,7 +1,7 @@
 //! Typed events: the meaning of a parsed log entry.
 
 use crate::format::{Entry, Token};
-use crate::ids::{DId, QId, TaskId};
+use crate::ids::{DId, MId, QId, TaskId};
 
 /// Why a task is stalled: waiting for a question, or a free-text reason.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +145,18 @@ pub enum Event {
         q: QId,
         p: u8,
     },
+    /// A message from the user to the agent (survives `CLEAN_TASKS` until delivered).
+    Message {
+        m: MId,
+        kind: MsgKind,
+        text: String,
+        /// The client it came from, when not the local viewer.
+        from: Option<String>,
+    },
+    /// The message reached the agent.
+    MessageDelivered {
+        m: MId,
+    },
     /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
     About {
         text: String,
@@ -202,6 +214,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "QUESTION_RECALLED",
     "QUESTION_DELIVERED",
     "QUESTION_PICK",
+    "MESSAGE",
+    "MESSAGE_DELIVERED",
     "DECISION_ALT",
     "QUESTION_OPTION",
     "QUESTION_WHY",
@@ -257,6 +271,8 @@ impl Event {
             Event::Recalled { .. } => "QUESTION_RECALLED",
             Event::Delivered { .. } => "QUESTION_DELIVERED",
             Event::Pick { .. } => "QUESTION_PICK",
+            Event::Message { .. } => "MESSAGE",
+            Event::MessageDelivered { .. } => "MESSAGE_DELIVERED",
             Event::DecisionAlt { .. } => "DECISION_ALT",
             Event::QOption { .. } => "QUESTION_OPTION",
             Event::Why { .. } => "QUESTION_WHY",
@@ -346,6 +362,17 @@ impl Event {
             Event::QOption { q, text: t } | Event::Why { q, text: t } => vec![word(q), text(t)],
             Event::Priority { q, p } => vec![word(q), word(format!("P{p}"))],
             Event::DecisionAlt { d, text: t } => vec![word(d), text(t)],
+            Event::Message {
+                m,
+                kind,
+                text: t,
+                from,
+            } => {
+                let mut v = vec![word(m), word(kind.word()), text(t)];
+                opt_text(&mut v, from);
+                v
+            }
+            Event::MessageDelivered { m } => vec![word(m)],
             Event::Decide {
                 d,
                 q,
@@ -489,6 +516,13 @@ impl Event {
                 q: a.q()?,
                 text: a.text()?,
             },
+            "MESSAGE" => Event::Message {
+                m: a.word_as()?,
+                kind: MsgKind::parse(&a.word()?)?,
+                text: a.text()?,
+                from: a.opt_text(),
+            },
+            "MESSAGE_DELIVERED" => Event::MessageDelivered { m: a.word_as()? },
             "DECISION_ALT" => Event::DecisionAlt {
                 d: a.d()?,
                 text: a.text()?,
@@ -614,6 +648,32 @@ impl ReplyKind {
             "accept" => Some(ReplyKind::Accept),
             "option" => Some(ReplyKind::Choose),
             "reject" => Some(ReplyKind::Reject),
+            _ => None,
+        }
+    }
+}
+
+/// What a message from the user asks of the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum MsgKind {
+    /// Change course: work on this next.
+    Focus,
+    /// Something to plan: tasks and subtasks.
+    Idea,
+}
+
+impl MsgKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            MsgKind::Focus => "focus",
+            MsgKind::Idea => "idea",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MsgKind> {
+        match s {
+            "focus" => Some(MsgKind::Focus),
+            "idea" => Some(MsgKind::Idea),
             _ => None,
         }
     }

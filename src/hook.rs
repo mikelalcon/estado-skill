@@ -172,7 +172,10 @@ fn record_and_deliver(
             return Vec::new();
         }
     };
-    if new_session(&board).is_none() && board.current().pending_recalls().is_empty() {
+    if new_session(&board).is_none()
+        && board.current().pending_recalls().is_empty()
+        && board.pending_messages().is_empty()
+    {
         return Vec::new();
     }
     let stamp = crate::clock::stamp(now);

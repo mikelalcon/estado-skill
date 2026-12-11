@@ -202,6 +202,29 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::Message { text, from, .. } => {
+            if text.trim().is_empty() {
+                return usage("the message is empty");
+            }
+            if text.len() > MAX_TEXT {
+                return usage(format!(
+                    "text is {} bytes; the limit is {MAX_TEXT} (16 KiB)",
+                    text.len()
+                ));
+            }
+            if let Some(f) = from {
+                word("from", f)?;
+            }
+            None
+        }
+        Event::MessageDelivered { m } => {
+            match board.messages.get(m) {
+                None => return usage(format!("unknown message {m}")),
+                Some(x) if x.delivered => return usage(format!("{m} was delivered already")),
+                Some(_) => {}
+            }
+            None
+        }
         Event::DecisionAlt { d, text } => {
             if !plan.decisions.iter().any(|x| x.d == *d) {
                 return usage(format!("unknown decision {d} in the current plan"));
@@ -427,6 +450,17 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 None,
             ))
         }
+        Cmd::Message { kind, text, from } => store.transact(|b| {
+            let m = b.alloc_m();
+            let ev = Event::Message {
+                m,
+                kind: *kind,
+                text: text.clone(),
+                from: from.clone(),
+            };
+            check(b, &ev)?;
+            Ok((ev, ok(format!("{m} SENT"), None)))
+        }),
         Cmd::About { text } => {
             let now = crate::clock::now();
             let text = text.trim();

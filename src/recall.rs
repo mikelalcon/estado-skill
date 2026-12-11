@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::ZonedDateTime;
 
-use crate::event::{Event, ReplyKind};
+use crate::event::{Event, MsgKind, ReplyKind};
 use crate::format::render_entry;
 use crate::store::{CmdError, Store};
 
@@ -71,6 +71,23 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
         }
         out.push(s);
     }
+    for m in board.pending_messages() {
+        let ev = Event::MessageDelivered { m: m.m };
+        lines.push(render_entry(stamp, ev.name(), &ev.args()));
+        let from = m
+            .from
+            .as_ref()
+            .map_or(String::new(), |f| format!(" (from {f})"));
+        let text = &m.text;
+        out.push(match m.kind {
+            MsgKind::Focus => format!(
+                "The user asks you to focus on: \"{text}\"{from}. Like a message in your chat: finish what you are doing right now, then change course; say in one line what you will do."
+            ),
+            MsgKind::Idea => format!(
+                "The user sent an idea from the estado viewer: \"{text}\"{from}. Like a message in your chat: finish what you are doing right now, then plan it: add tasks and subtasks with estado add, ask what you need (with --priority, --pick and --sure), then carry on with your current work unless the idea says otherwise."
+            ),
+        });
+    }
     (lines, out)
 }
 
@@ -83,7 +100,8 @@ pub fn deliver(store: &Store) -> Result<Vec<String>, CmdError> {
 
 pub fn deliver_at(store: &Store, now: &ZonedDateTime) -> Result<Vec<String>, CmdError> {
     // Lock-free look first: the common answer is "nothing to deliver".
-    if store.board()?.current().pending_recalls().is_empty() {
+    let board = store.board()?;
+    if board.current().pending_recalls().is_empty() && board.pending_messages().is_empty() {
         return Ok(Vec::new());
     }
     let stamp = crate::clock::stamp(now);

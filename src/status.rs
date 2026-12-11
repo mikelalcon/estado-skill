@@ -190,6 +190,18 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         })
         .collect();
     head.extend(questions);
+    head.extend(board.pending_messages().into_iter().map(|m| {
+        let from = m
+            .from
+            .as_ref()
+            .map_or(String::new(), |f| format!(" from {f}"));
+        format!(
+            "MESSAGE {} {} {}{from} WAITING",
+            m.m,
+            m.kind.word(),
+            quote(&m.text)
+        )
+    }));
 
     let tasks = plan.visible_tasks();
     let stalled: Vec<String> = tasks
