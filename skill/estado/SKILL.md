@@ -28,7 +28,7 @@ At session start you may get an estado summary injected by a hook. If not, run
 `[x]` means optional: leave it out or write the value, never the brackets.
 
 ```
-estado init                               start the log in the current folder
+estado init [--detail]                    start the log in the current folder
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1
@@ -49,6 +49,9 @@ estado committed 9.1 [sha]                default: HEAD of your current folder
 estado no-commit 9.1 ["why"]              this work needs no commit
 estado pushed 9.1 [remote/branch]         default: upstream of the current branch
 estado pr 9.1 42
+estado describe 9.1 "brief"               detail mode: what the task is (latest wins)
+estado context 9.1 "what changed, why..." detail mode: context note (all are kept)
+estado detail on|off ["reason"]           switch detail mode
 estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status                             compact summary; --full for everything
@@ -89,6 +92,19 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 - Starting over: retire questions that no longer matter, then `estado clean "reason"`.
 - Keep messages short (under 80 characters). Never put secrets in the log.
 - Never edit `.estado/log` by hand; it is append-only and estado validates every line.
+
+## Detail mode
+
+Off by default; turn it on only when the user asks for full context or a log another agent
+can pick up from: `estado detail on` (`estado init --detail` for a new log). `estado status`
+then shows DETAIL ON, and the session-start summary reminds you.
+
+- `estado describe ID "..."` once per task, when you add it: the goal, constraints, and how
+  to know it is done. Describing again replaces the brief. Text may span several lines.
+- `estado context ID "..."` after each meaningful step: what changed, why, what is left,
+  gotchas, how to verify. Notes are kept in order; write what a newcomer needs, not a diary.
+- Up to 16 KiB per text. Never put secrets in either.
+- When backfilling in detail mode, include `TASK_DESCRIBED` / `TASK_CONTEXT` lines.
 
 ## Questions the user recalls from the viewer
 The user can click an open question in the viewer to have you ask it again. Only if your

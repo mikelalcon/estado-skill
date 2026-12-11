@@ -32,6 +32,10 @@ pub struct Task {
     pub no_commit: bool,
     pub pushed: Option<String>,
     pub pr: Option<String>,
+    /// The task's brief (detail mode); the latest one wins.
+    pub description: Option<String>,
+    /// Context notes (detail mode), oldest first.
+    pub context: Vec<(Ts, String)>,
     pub created: Ts,
     pub updated: Ts,
 }
@@ -98,6 +102,8 @@ pub struct Plan {
 pub struct Board {
     pub plans: Vec<Plan>,
     pub last_at: Option<Ts>,
+    /// Detail mode: a project setting, it survives `CLEAN_TASKS`.
+    pub detail: bool,
     max_task: u32,
     max_sub: HashMap<u32, u32>,
     max_q: u32,
@@ -302,6 +308,8 @@ impl Plan {
                             no_commit: false,
                             pushed: None,
                             pr: None,
+                            description: None,
+                            context: vec![],
                             created: at,
                             updated: at,
                         },
@@ -349,6 +357,13 @@ impl Plan {
                 self.with_task(*id, at, |t| t.pushed = Some(target.clone()))
             }
             Event::Pr { id, pr } => self.with_task(*id, at, |t| t.pr = Some(pr.clone())),
+            Event::Described { id, text } => {
+                self.with_task(*id, at, |t| t.description = Some(text.clone()))
+            }
+            Event::Context { id, text } => {
+                self.with_task(*id, at, |t| t.context.push((at, text.clone())))
+            }
+            Event::DetailOn { .. } | Event::DetailOff { .. } => {}
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
                 if self.questions.contains_key(q) {
@@ -440,6 +455,7 @@ impl Board {
         Board {
             plans: vec![Plan::new(1, None)],
             last_at: None,
+            detail: false,
             max_task: 0,
             max_sub: HashMap::new(),
             max_q: 0,
@@ -497,6 +513,8 @@ impl Board {
             reconstructed: reconstructed && !marker,
         });
         match event {
+            Some(Event::DetailOn { .. }) => self.detail = true,
+            Some(Event::DetailOff { .. }) => self.detail = false,
             Some(Event::BackfillStart { .. }) => self.in_backfill = true,
             Some(Event::BackfillEnd { .. }) => self.in_backfill = false,
             Some(Event::Clean { reason }) => {
@@ -857,9 +875,25 @@ mod tests {
                 id: "8d3c41b2".into(),
                 folder: Some("/a b/c".into()),
             },
+            Event::DetailOn { reason: None },
+            Event::DetailOn {
+                reason: Some("handoff \"ready\"".into()),
+            },
+            Event::DetailOff { reason: None },
+            Event::DetailOff {
+                reason: Some("too noisy".into()),
+            },
         ];
         for id in [TaskId::top(9), TaskId::sub(9, 1)] {
             v.extend([
+                Event::Described {
+                    id,
+                    text: "Goal:\nline two \"q\"\n\ttabbed \\ end".into(),
+                },
+                Event::Context {
+                    id,
+                    text: "changed x\n\nwhy y".into(),
+                },
                 Event::NewTask {
                     id,
                     title: "t \"q\"".into(),
@@ -1031,6 +1065,57 @@ mod tests {
                 ev.name()
             );
         }
+    }
+
+    #[test]
+    fn detail_events_round_trip_multiline() {
+        for ev in sample_events().into_iter().filter(|e| {
+            matches!(
+                e,
+                Event::Described { .. }
+                    | Event::Context { .. }
+                    | Event::DetailOn { .. }
+                    | Event::DetailOff { .. }
+            )
+        }) {
+            let line = render_entry("2026-12-10T15:00:00+01:00", ev.name(), &ev.args());
+            assert_eq!(line.lines().count(), 1, "{line}");
+            let LogLine::Entry(e) = parse_line(&line) else {
+                panic!("{line}")
+            };
+            assert_eq!(Event::from_entry(&e), Some(ev));
+        }
+    }
+
+    #[test]
+    fn description_latest_wins_context_accumulates_detail_survives_clean() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "a""#,
+            r#"NEW_SUBTASK 1.1 "b""#,
+            "DETAIL_ON",
+            r#"TASK_DESCRIBED 1 "first""#,
+            r#"TASK_DESCRIBED 1 "second\nline""#,
+            r#"TASK_CONTEXT 1 "c1""#,
+            r#"SUBTASK_CONTEXT 1.1 "s1""#,
+            r#"TASK_CONTEXT 1 "c2""#,
+            r#"TASK_DESCRIBED 7 "nobody""#,
+        ));
+        assert!(b.detail);
+        let t = b.current().task(id("1")).unwrap();
+        assert_eq!(t.description.as_deref(), Some("second\nline"));
+        let texts: Vec<&str> = t.context.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(texts, ["c1", "c2"]);
+        assert_eq!(b.current().task(id("1.1")).unwrap().context.len(), 1);
+        let b = board(&log!(
+            r#"NEW_TASK 1 "a""#,
+            "DETAIL_ON",
+            "CLEAN_TASKS",
+            r#"NEW_TASK 1 "b""#,
+        ));
+        assert!(b.detail);
+        assert_eq!(b.plans.len(), 2);
+        let b = board(&log!("DETAIL_ON", "DETAIL_OFF"));
+        assert!(!b.detail);
     }
 
     #[test]

@@ -30,11 +30,20 @@ pub struct InstallArgs {
     pub dry_run: bool,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailState {
+    On,
+    Off,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// Create .estado/ and register the project
     Init {
         path: Option<PathBuf>,
+        /// Start the log in detail mode (descriptions and context)
+        #[arg(long)]
+        detail: bool,
     },
     /// Add a task, or a subtask with PARENT; prints the new id
     Add {
@@ -109,6 +118,24 @@ pub enum Cmd {
     Pr {
         id: TaskId,
         pr: String,
+    },
+    /// Give a task its brief: goal, constraints, how to know it is done
+    Describe {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Record what changed, why, what is left and what to watch out for
+    Context {
+        id: TaskId,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Turn detail mode on or off for this project
+    Detail {
+        state: DetailState,
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
     },
     /// Archive the current plan and start fresh
     Clean {

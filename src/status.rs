@@ -42,8 +42,12 @@ fn clip(s: String, max: usize) -> String {
     out
 }
 
-/// The log line without its timestamp, cut to 60 characters.
+/// The log line without its timestamp, cut to 60 characters (no text for briefs and context).
 pub fn describe(ev: &Event) -> String {
+    // Briefs and context notes are long and are not for the summary: name and id only.
+    if let Event::Described { id, .. } | Event::Context { id, .. } = ev {
+        return format!("{} {id}", ev.name());
+    }
     let args: Vec<Token> = ev.args();
     let line = render_entry("", ev.name(), &args);
     clip(line.trim_start().to_string(), DESCRIBE_MAX)
@@ -157,6 +161,9 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         "estado · {name} · plan {} · {done}/{total} done",
         plan.number
     )];
+    if board.detail {
+        head.push("DETAIL ON".to_string());
+    }
 
     let questions: Vec<String> = plan
         .open_questions()
@@ -253,6 +260,12 @@ fn full_sections(plan: &Plan, now: jiff::Timestamp) -> Vec<String> {
         }
         if !t.commits.is_empty() {
             s.push_str(&format!(" commit {}", t.commits.join(",")));
+        }
+        if t.description.is_some() {
+            s.push_str(" described");
+        }
+        if !t.context.is_empty() {
+            s.push_str(&format!(" {} context", t.context.len()));
         }
         s
     };

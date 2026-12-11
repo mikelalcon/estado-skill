@@ -102,6 +102,20 @@ pub enum Event {
         id: String,
         folder: Option<String>,
     },
+    Described {
+        id: TaskId,
+        text: String,
+    },
+    Context {
+        id: TaskId,
+        text: String,
+    },
+    DetailOn {
+        reason: Option<String>,
+    },
+    DetailOff {
+        reason: Option<String>,
+    },
     /// Written by `estado import` only: history after this line is reconstructed.
     BackfillStart {
         note: String,
@@ -141,6 +155,12 @@ pub const EVENT_NAMES: &[&str] = &[
     "SUBTASK_PUSHED",
     "TASK_PR",
     "SUBTASK_PR",
+    "TASK_DESCRIBED",
+    "SUBTASK_DESCRIBED",
+    "TASK_CONTEXT",
+    "SUBTASK_CONTEXT",
+    "DETAIL_ON",
+    "DETAIL_OFF",
     "CLEAN_TASKS",
     "OPEN_QUESTION",
     "QUESTION_ANSWERED",
@@ -186,6 +206,10 @@ impl Event {
             Event::NoCommit { id, .. } => pick(id, "TASK_NO_COMMIT", "SUBTASK_NO_COMMIT"),
             Event::Pushed { id, .. } => pick(id, "TASK_PUSHED", "SUBTASK_PUSHED"),
             Event::Pr { id, .. } => pick(id, "TASK_PR", "SUBTASK_PR"),
+            Event::Described { id, .. } => pick(id, "TASK_DESCRIBED", "SUBTASK_DESCRIBED"),
+            Event::Context { id, .. } => pick(id, "TASK_CONTEXT", "SUBTASK_CONTEXT"),
+            Event::DetailOn { .. } => "DETAIL_ON",
+            Event::DetailOff { .. } => "DETAIL_OFF",
             Event::Clean { .. } => "CLEAN_TASKS",
             Event::Ask { .. } => "OPEN_QUESTION",
             Event::Answer { .. } => "QUESTION_ANSWERED",
@@ -208,6 +232,14 @@ impl Event {
         match self {
             Event::NewTask { id, title } | Event::Rename { id, title } => {
                 vec![word(id), text(title)]
+            }
+            Event::Described { id, text: t } | Event::Context { id, text: t } => {
+                vec![word(id), text(t)]
+            }
+            Event::DetailOn { reason } | Event::DetailOff { reason } => {
+                let mut v = vec![];
+                opt_text(&mut v, reason);
+                v
             }
             Event::Start { id } => vec![word(id)],
             Event::Progress { id, pct, msg, slow } => {
@@ -347,6 +379,20 @@ impl Event {
             "TASK_PR" => Event::Pr {
                 id: a.id()?,
                 pr: a.word()?,
+            },
+            "TASK_DESCRIBED" => Event::Described {
+                id: a.id()?,
+                text: a.text()?,
+            },
+            "TASK_CONTEXT" => Event::Context {
+                id: a.id()?,
+                text: a.text()?,
+            },
+            "DETAIL_ON" => Event::DetailOn {
+                reason: a.opt_text(),
+            },
+            "DETAIL_OFF" => Event::DetailOff {
+                reason: a.opt_text(),
             },
             "CLEAN_TASKS" => Event::Clean {
                 reason: a.opt_text(),

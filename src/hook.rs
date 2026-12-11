@@ -122,6 +122,9 @@ pub fn prompt_json(agent: Agent, context: &str) -> String {
     v.to_string()
 }
 
+/// Added to the session-start summary when detail mode is on.
+const DETAIL_HINT: &str = "Detail mode is on: give every task a brief with estado describe ID \"...\", and after each meaningful step record what changed, why, what's left and what to watch out for with estado context ID \"...\".";
+
 /// What the Claude session-start summary tells the agent about `estado wait`.
 fn wait_hint(root: &Path, source: Option<&str>) -> String {
     let mut h = format!(
@@ -301,6 +304,9 @@ pub fn run(
             let mut ctx = status::render(&board, &project::name(&root), &opts);
             if let Some(w) = warning {
                 ctx = format!("{w}\n{ctx}");
+            }
+            if board.detail {
+                ctx.push_str(&format!("\n{DETAIL_HINT}"));
             }
             if agent == Agent::Claude {
                 ctx.push_str(&format!("\n{}", wait_hint(&root, input.source.as_deref())));

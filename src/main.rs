@@ -42,9 +42,9 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
     let cwd = std::env::current_dir()
         .map_err(|e| CmdError::Io(format!("cannot read current folder: {e}")))?;
     let cmd = match &cli.cmd {
-        Some(Cmd::Init { path }) => {
+        Some(Cmd::Init { path, detail }) => {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
-            return init(&target);
+            return init(&target, *detail);
         }
         Some(Cmd::All) => return all(),
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
@@ -135,7 +135,7 @@ fn all() -> Result<(), CmdError> {
     tui::project::run(Start::All).map_err(|e| CmdError::Io(format!("viewer: {e}")))
 }
 
-fn init(target: &Path) -> Result<(), CmdError> {
+fn init(target: &Path, detail: bool) -> Result<(), CmdError> {
     let home = registry::home();
     if let Some(h) = &home
         && let (Ok(a), Ok(b)) = (std::fs::canonicalize(target), std::fs::canonicalize(h))
@@ -152,6 +152,22 @@ fn init(target: &Path) -> Result<(), CmdError> {
             project::DIR
         ))
     })?;
+    if detail {
+        // Only a new log starts in detail mode; an existing one uses `estado detail on`.
+        let store = Store::new(root.clone());
+        let written = store.transact_opt_at(&clock::now(), |b| {
+            if b.detail {
+                return Ok(None);
+            }
+            if b.last_at.is_some() {
+                return Err(CmdError::Usage(
+                    "this project already has a log; use `estado detail on`".into(),
+                ));
+            }
+            Ok(Some(estado::event::Event::DetailOn { reason: None }))
+        });
+        written?;
+    }
     say!("estado: initialized {}", root.display());
     let reg = match &home {
         Some(h) => registry::add(h, &root)

@@ -45,11 +45,14 @@ mod tests {
             "estado clean",
             "estado status",
             "estado import",
+            "estado describe",
+            "estado context",
+            "estado detail",
             "estado wait",
         ] {
             assert!(SKILL_MD.contains(v), "{v}");
         }
-        assert!(SKILL_MD.lines().count() < 160);
+        assert!(SKILL_MD.lines().count() < 180);
     }
 
     #[test]

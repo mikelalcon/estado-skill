@@ -1,6 +1,6 @@
 //! Write verbs: validate against the current plan, then append one event.
 
-use crate::cli::Cmd;
+use crate::cli::{Cmd, DetailState};
 use crate::event::{Event, Stall};
 use crate::git;
 use crate::ids::{DId, QId, TaskId};
@@ -78,6 +78,9 @@ fn known_question(plan: &Plan, q: QId) -> Result<(), CmdError> {
     }
 }
 
+/// Longest description or context text, in bytes.
+pub const MAX_TEXT: usize = 16 * 1024;
+
 /// The one validator for an event against the board: the same rules for the
 /// write verbs and for `estado import`. `Ok(Some(w))` is a warning for an odd
 /// transition; `Err` is a rejection.
@@ -128,6 +131,16 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             live(plan, *id)?;
             None
         }
+        Event::Described { id, text } | Event::Context { id, text } => {
+            live(plan, *id)?;
+            if text.len() > MAX_TEXT {
+                return usage(format!(
+                    "text is {} bytes; the limit is {MAX_TEXT} (16 KiB)",
+                    text.len()
+                ));
+            }
+            None
+        }
         Event::Ask { task, .. } => {
             if let Some(t) = task {
                 live(plan, *t)?;
@@ -159,6 +172,8 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             None
         }
         Event::Clean { .. }
+        | Event::DetailOn { .. }
+        | Event::DetailOff { .. }
         | Event::Session { .. }
         | Event::BackfillStart { .. }
         | Event::BackfillEnd { .. } => None,
@@ -299,6 +314,36 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             let pr = word("PR", pr)?;
             let label = format!("PR {pr}");
             transition(store, *id, &label, |id| Event::Pr { id, pr: pr.clone() })
+        }
+        Cmd::Describe { id, text } => transition(store, *id, "DESCRIBED", |id| Event::Described {
+            id,
+            text: text.clone(),
+        }),
+        Cmd::Context { id, text } => transition(store, *id, "CONTEXT", |id| Event::Context {
+            id,
+            text: text.clone(),
+        }),
+        Cmd::Detail { state, reason } => {
+            let on = *state == DetailState::On;
+            let now = crate::clock::now();
+            store.transact_opt_at(&now, |b| {
+                // Already in that state: nothing to write.
+                Ok((b.detail != on).then(|| {
+                    if on {
+                        Event::DetailOn {
+                            reason: reason.clone(),
+                        }
+                    } else {
+                        Event::DetailOff {
+                            reason: reason.clone(),
+                        }
+                    }
+                }))
+            })?;
+            Ok(ok(
+                format!("DETAIL {}", if on { "ON" } else { "OFF" }),
+                None,
+            ))
         }
         Cmd::Clean { reason } => store.transact(|b| {
             let next = b.current().number + 1;
