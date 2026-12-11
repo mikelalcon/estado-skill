@@ -176,7 +176,13 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
         Event::Recalled { q, reply } => {
             open_question(plan, *q)?;
             if let Some((_, t)) = reply {
-                choice_text("reply", t)?;
+                // A chosen option carries its number: "9. " on top of the option itself.
+                if t.trim().is_empty() || t.chars().count() > MAX_CHOICE + 3 {
+                    return usage(format!(
+                        "the reply must be 1 to {} characters",
+                        MAX_CHOICE + 3
+                    ));
+                }
             }
             None
         }
@@ -517,6 +523,9 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                             CmdError::Usage(format!("{q} has no pick to accept or reject"))
                         })
                 };
+                if n.is_some() && *how != Some(RecallHow::Option) {
+                    return usage("a number goes only with option: estado recall Qn option N");
+                }
                 let reply = match how {
                     None => None,
                     Some(RecallHow::Accept) => Some((ReplyKind::Accept, pick()?)),
@@ -527,10 +536,10 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                             .checked_sub(1)
                             .and_then(|i| question.options.get(i))
                             .ok_or_else(|| {
-                                CmdError::Usage(format!(
-                                    "{q} has {} options; choose one from 1 to {0}",
-                                    question.options.len()
-                                ))
+                                CmdError::Usage(match question.options.len() {
+                                    0 => format!("{q} has no options"),
+                                    k => format!("{q} has {k} options; choose one from 1 to {k}"),
+                                })
                             })?;
                         Some((ReplyKind::Choose, format!("{i}. {o}")))
                     }

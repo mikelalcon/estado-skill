@@ -208,3 +208,30 @@ fn recall_passes_the_users_reply_and_the_agent_is_told_to_confirm() {
         "{out}"
     );
 }
+
+#[test]
+fn the_longest_option_can_still_be_chosen_and_stray_numbers_are_refused() {
+    let (_d, root, home) = project();
+    let long = "x".repeat(200);
+    ok(
+        &root,
+        &home,
+        &[
+            "ask", "Which?", "--option", &long, "--pick", "y", "--sure", "50",
+        ],
+    );
+    ok(&root, &home, &["recall", "Q1", "option", "1"]);
+    assert!(
+        log(&root)
+            .last()
+            .unwrap()
+            .contains(&format!("option \"1. {long}\""))
+    );
+    run(&root, &home, &["recall", "Q1", "accept", "7"])
+        .code(2)
+        .stderr(predicates::str::contains("only with option"));
+    ok(&root, &home, &["ask", "No options?"]);
+    run(&root, &home, &["recall", "Q2", "option", "1"])
+        .code(2)
+        .stderr(predicates::str::contains("Q2 has no options"));
+}

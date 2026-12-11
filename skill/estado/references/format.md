@@ -58,7 +58,7 @@ spellings alike. `[x]` marks an optional argument.
 | `OPEN_QUESTION` | Qn [task] "question" | question becomes OPEN |
 | `QUESTION_ANSWERED` | Qn "summary" | question becomes ANSWERED |
 | `QUESTION_RETIRED` | Qn "why" | question becomes RETIRED (no longer relevant) |
-| `QUESTION_RECALLED` | Qn | the user asked for this open question to be asked again |
+| `QUESTION_RECALLED` | Qn [accept\|option\|reject "text"] | the user, in the viewer, asked for this open question again, or replied: accepted the pick, chose an option ("N. text") or rejected the pick; the agent confirms in chat before `estado answer` |
 | `QUESTION_DELIVERED` | Qn | the recall of Qn was handed to the agent |
 | `QUESTION_PICK` | Qn N% "text" | the asking agent's pick for open Qn and how sure it is (latest wins) |
 | `QUESTION_OPTION` | Qn "text" | a choice offered with open Qn; they add up in order, at most 9 |

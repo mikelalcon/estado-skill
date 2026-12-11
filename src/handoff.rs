@@ -242,7 +242,7 @@ fn render_in(
 
     // Project: open and answered questions (settled ones must not be re-asked); retired
     // ones no longer matter and are left out. One task: every state.
-    let questions: Vec<_> = plan
+    let mut questions: Vec<_> = plan
         .questions
         .values()
         .filter(|q| match id {
@@ -250,6 +250,8 @@ fn render_in(
             Some(_) => q.task.is_some_and(in_scope),
         })
         .collect();
+    // Most urgent first, as everywhere else.
+    questions.sort_by_key(|q| (q.priority.unwrap_or(4), q.q));
     out.push("## Questions".to_string());
     out.push(String::new());
     if questions.is_empty() {
@@ -356,7 +358,7 @@ fn render_in(
         "This project records its progress with estado, an append-only log in `.estado/log`. \
          Run `estado status` to see the current state (add `--full` for everything). \
          As you work, log it: `estado start ID`, `estado progress ID PCT \"what happened\"`, \
-         `estado done ID \"result\"`, `estado ask [ID] \"question\"` when you need the user, \
+         `estado done ID \"result\"`, `estado ask [ID] \"question\" --priority P2 --pick \"choice\" --sure 70` when you need the user, \
          `estado decide \"decision, and why\"`, and `estado committed ID` after each commit. \
          {extra} Never edit the log by hand."
     ));

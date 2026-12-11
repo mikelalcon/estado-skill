@@ -428,12 +428,14 @@ impl Plan {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Answered(summary.clone());
                     question.recall_pending = false;
+                    question.reply = None;
                 }
             }
             Event::Retire { q, why } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Retired(why.clone());
                     question.recall_pending = false;
+                    question.reply = None;
                 }
             }
             Event::Recalled { q, reply } => {

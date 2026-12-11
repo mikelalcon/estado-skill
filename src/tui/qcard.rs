@@ -77,7 +77,7 @@ pub fn lines(plan: &Plan, q: QId, now: Timestamp, width: usize) -> Vec<Line<'sta
         out.push(Line::raw(""));
         let head = format!("Pick: {p} · ");
         let pct = format!("{sure}% sure");
-        if head.chars().count() + pct.len() <= width {
+        if unicode_width::UnicodeWidthStr::width(head.as_str()) + pct.len() <= width {
             out.push(Line::from(vec![
                 Span::raw(head),
                 Span::styled(pct, sure_style(*sure)),

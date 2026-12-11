@@ -1423,7 +1423,11 @@ impl App {
             }
             Screen::Question(q) => {
                 if let Some(p) = self.card_plan() {
-                    let live = self.card_from.is_some_and(|c| c.screen == Screen::Project);
+                    // Replies only for the live plan's questions: not once a new plan began.
+                    let last = self.last_plan();
+                    let live = self
+                        .card_from
+                        .is_some_and(|c| c.screen == Screen::Project && c.plan == last);
                     qcard::render(f, area, p, q, clock::now().timestamp(), self.scroll, live);
                 }
             }

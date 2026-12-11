@@ -171,7 +171,10 @@ codes when you move the mouse, run `reset`.
 ### Asking a question again
 
 Clicking an open question records a recall in the log, and the agent asks it again in its
-chat. Answers go through `estado answer` as usual.
+chat; when the agent is at least 90% sure of its pick, the click accepts the pick instead.
+On a question's card (`→`) you can also accept the pick, choose an option or reject the
+pick. Either way the agent confirms your reply in chat, then records it with
+`estado answer`.
 
 - **Claude Code:** the session-start hook tells the agent to keep `estado wait` running in
   the background. The question arrives within about a second, even while the agent is idle.
@@ -211,7 +214,7 @@ estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
 estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
-estado recall Q3                          what a viewer click does: ask Q3 again in the agent's chat
+estado recall Q3 [accept|reject|option N] what the viewer sends: ask Q3 again, or pass your reply (the agent confirms it in chat)
 estado wait                               background only: delivers recalled questions (Claude Code)
 estado all                                viewer on all projects
 ```

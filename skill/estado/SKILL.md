@@ -150,7 +150,7 @@ log directly instead of in a long report:
 
 ```
 You are on estado task 9.2. Log with literal arguments only:
-estado start 9.2 · estado progress 9.2 PCT "msg" · estado ask 9.2 "question" · estado done 9.2 "result"
+estado start 9.2 · estado progress 9.2 PCT "msg" · estado ask 9.2 "question" --priority P2 --pick "x" --sure 70 · estado done 9.2 "result"
 ```
 
 ## Adopting mid-session
