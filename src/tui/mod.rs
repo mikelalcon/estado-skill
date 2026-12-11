@@ -4,5 +4,6 @@ pub mod colors;
 pub mod glyphs;
 pub mod plans;
 pub mod project;
+pub mod qcard;
 pub mod recent;
 pub mod timeline;

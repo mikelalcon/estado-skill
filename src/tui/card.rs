@@ -58,7 +58,7 @@ pub(crate) fn event_question(ev: &Event) -> Option<QId> {
         Event::Ask { q, .. }
         | Event::Answer { q, .. }
         | Event::Retire { q, .. }
-        | Event::Recalled { q }
+        | Event::Recalled { q, .. }
         | Event::Delivered { q } => Some(*q),
         _ => None,
     }
@@ -86,7 +86,7 @@ fn span(secs: i64) -> String {
 
 /// Word-wrap `text` after `prefix`; continuation lines are indented under the text.
 /// Runs of spaces inside a row are kept as written. No row is wider than `width` cells.
-fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
     let prefix = clean(prefix);
     let indent = if prefix.width() + 1 < width {
         prefix.width()
@@ -155,7 +155,7 @@ fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
 }
 
 /// Wrap multi-line text: each line gets its own rows; a blank line is one empty row.
-fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -306,7 +306,11 @@ pub(crate) fn phrase(e: &Event) -> Option<String> {
         Ask { q, text, .. } => format!("asked {q}: {text}"),
         Answer { q, summary } => format!("{q} answered: {summary}"),
         Retire { q, why } => format!("{q} retired: {why}"),
-        Recalled { q } => format!("{q} recalled from the viewer"),
+        Recalled { q, reply: None } => format!("{q} recalled from the viewer"),
+        Recalled {
+            q,
+            reply: Some((k, t)),
+        } => format!("{q} answered in the viewer: {} {t}", k.word()),
         Delivered { q } => format!("{q} shown to the agent"),
         Decide { d, text, .. } => format!("decided {d}: {text}"),
         Described { .. } => "described".into(),

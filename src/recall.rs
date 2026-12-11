@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::ZonedDateTime;
 
-use crate::event::Event;
+use crate::event::{Event, ReplyKind};
 use crate::format::render_entry;
 use crate::store::{CmdError, Store};
 
@@ -38,10 +38,21 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
     for q in plan.pending_recalls() {
         let ev = Event::Delivered { q: q.q };
         lines.push(render_entry(stamp, ev.name(), &ev.args()));
-        let mut s = format!(
-            "The user clicked {} in the estado viewer. Ask it again now, in plain words, and wait for the answer: {}: \"{}\"",
-            q.q, q.q, q.text
-        );
+        let (q_id, text) = (q.q, &q.text);
+        let mut s = match &q.reply {
+            None => format!(
+                "The user clicked {q_id} in the estado viewer. Ask it again now, in plain words, and wait for the answer: {q_id}: \"{text}\""
+            ),
+            Some((ReplyKind::Accept, p)) => format!(
+                "In the estado viewer the user accepted your pick for {q_id} (\"{text}\"): \"{p}\". Confirm it with them in one line in chat; when they agree, record it with estado answer {q_id} and carry on."
+            ),
+            Some((ReplyKind::Choose, o)) => format!(
+                "In the estado viewer the user chose option {o} for {q_id} (\"{text}\"). Confirm it with them in one line in chat; when they agree, record it with estado answer {q_id} and carry on."
+            ),
+            Some((ReplyKind::Reject, p)) => format!(
+                "In the estado viewer the user rejected your pick for {q_id} (\"{text}\"): \"{p}\". Ask them, in plain words, what they want instead, and wait for the answer."
+            ),
+        };
         if let Some(t) = q.task
             && let Some(task) = plan.tasks.get(&t)
         {
@@ -277,6 +288,7 @@ mod tests {
                 Ok((
                     Event::Recalled {
                         q: crate::ids::QId(n),
+                        reply: None,
                     },
                     (),
                 ))

@@ -1,7 +1,7 @@
 //! Write verbs: validate against the current plan, then append one event.
 
-use crate::cli::{Cmd, DetailState};
-use crate::event::{Event, Stall};
+use crate::cli::{Cmd, DetailState, RecallHow};
+use crate::event::{Event, ReplyKind, Stall};
 use crate::git;
 use crate::ids::{DId, QId, TaskId};
 use crate::replay::{Board, Plan, QState, Status};
@@ -173,8 +173,11 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             open_question(plan, *q)?;
             None
         }
-        Event::Recalled { q } => {
+        Event::Recalled { q, reply } => {
             open_question(plan, *q)?;
+            if let Some((_, t)) = reply {
+                choice_text("reply", t)?;
+            }
             None
         }
         Event::Delivered { q } => {
@@ -501,17 +504,45 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             check(b, &ev)?;
             Ok((ev, ok(format!("{q} RETIRED"), None)))
         }),
-        Cmd::Recall { q } => {
+        Cmd::Recall { q, how, n } => {
             let now = crate::clock::now();
             store.transact_opt_at(&now, |b| {
-                let ev = Event::Recalled { q: *q };
+                check(b, &Event::Recalled { q: *q, reply: None })?;
+                let question = &b.current().questions[q];
+                let pick = || {
+                    question
+                        .pick
+                        .as_ref()
+                        .map(|(_, p)| p.clone())
+                        .ok_or_else(|| {
+                            CmdError::Usage(format!("{q} has no pick to accept or reject"))
+                        })
+                };
+                let reply = match how {
+                    None => None,
+                    Some(RecallHow::Accept) => Some((ReplyKind::Accept, pick()?)),
+                    Some(RecallHow::Reject) => Some((ReplyKind::Reject, pick()?)),
+                    Some(RecallHow::Option) => {
+                        let i = n.unwrap_or(0) as usize;
+                        let o = i
+                            .checked_sub(1)
+                            .and_then(|i| question.options.get(i))
+                            .ok_or_else(|| {
+                                CmdError::Usage(format!(
+                                    "{q} has {} options; choose one from 1 to {0}",
+                                    question.options.len()
+                                ))
+                            })?;
+                        Some((ReplyKind::Choose, format!("{i}. {o}")))
+                    }
+                };
+                let ev = Event::Recalled { q: *q, reply };
                 check(b, &ev)?;
-                // Already pending: nothing to write.
-                Ok(if b.current().questions[q].recall_pending {
-                    None
-                } else {
-                    Some(ev)
-                })
+                // The same request already waits for delivery: nothing to write.
+                let Event::Recalled { reply, .. } = &ev else {
+                    unreachable!()
+                };
+                Ok((!(question.recall_pending && question.reply == *reply)).then_some(ev))
             })?;
             Ok(ok(format!("{q} RECALLED"), None))
         }

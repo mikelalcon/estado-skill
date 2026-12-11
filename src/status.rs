@@ -176,6 +176,9 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
             let mut s = format!("OPEN_QUESTION {}{p} {}", q.q, quote(&q.text));
             if q.recall_pending {
                 s.push_str(" RECALLED");
+                if let Some((k, t)) = &q.reply {
+                    s.push_str(&format!(" {} {}", k.word(), quote(t)));
+                }
             }
             if let Some(t) = q.task {
                 s.push_str(&format!(" task {t}"));

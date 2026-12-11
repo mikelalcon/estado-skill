@@ -147,3 +147,64 @@ fn import_accepts_question_details_for_open_questions_only() {
     std::fs::write(root.join(".estado/c.txt"), "QUESTION_PICK Q9 50% \"x\"\n").unwrap();
     run(&root, &home, &["import", ".estado/c.txt"]).code(2);
 }
+
+#[test]
+fn recall_passes_the_users_reply_and_the_agent_is_told_to_confirm() {
+    let (_d, root, home) = project();
+    let a = [
+        "ask",
+        "Keep old saves?",
+        "--pick",
+        "migrate",
+        "--sure",
+        "90",
+        "--option",
+        "migrate",
+        "--option",
+        "drop",
+    ];
+    ok(&root, &home, &a);
+    ok(&root, &home, &["ask", "No pick?"]);
+    assert_eq!(ok(&root, &home, &["recall", "Q1", "accept"]), "Q1 RECALLED");
+    let last = || log(&root).last().unwrap().clone();
+    assert_eq!(
+        last(),
+        format!("{T} QUESTION_RECALLED Q1 accept \"migrate\"")
+    );
+    // The same reply again writes nothing; a different one replaces it.
+    let n = log(&root).len();
+    ok(&root, &home, &["recall", "Q1", "accept"]);
+    assert_eq!(log(&root).len(), n);
+    ok(&root, &home, &["recall", "Q1", "option", "2"]);
+    assert_eq!(
+        last(),
+        format!("{T} QUESTION_RECALLED Q1 option \"2. drop\"")
+    );
+    let s = ok(&root, &home, &["status"]);
+    assert!(s.contains("RECALLED option \"2. drop\""), "{s}");
+    run(&root, &home, &["recall", "Q1", "option", "3"]).code(2);
+    run(&root, &home, &["recall", "Q2", "accept"])
+        .code(2)
+        .stderr(predicates::str::contains("no pick"));
+    let prompt = || {
+        let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+        let o = estado(&root, &home)
+            .args(["hook", "claude", "prompt"])
+            .write_stdin(stdin)
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let out = prompt();
+    assert!(
+        out.contains("the user chose option 2. drop for Q1")
+            && out.contains("Confirm it with them in one line in chat"),
+        "{out}"
+    );
+    ok(&root, &home, &["recall", "Q1", "reject"]);
+    let out = prompt();
+    assert!(
+        out.contains("rejected your pick for Q1") && out.contains("what they want instead"),
+        "{out}"
+    );
+}

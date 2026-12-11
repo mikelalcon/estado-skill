@@ -34,6 +34,13 @@ pub struct InstallArgs {
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallHow {
+    Accept,
+    Reject,
+    Option,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailState {
     On,
     Off,
@@ -183,9 +190,13 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true)]
         why: String,
     },
-    /// Ask the agent to put an open question to the user again
+    /// Ask the agent to put an open question to the user again, or pass it the user's reply
+    /// (accept or reject its pick, or choose option N); the agent confirms in chat
     Recall {
         q: QId,
+        how: Option<RecallHow>,
+        /// The option number, with `option`
+        n: Option<u8>,
     },
     /// Block until the user recalls a question in the viewer; print what to ask
     Wait,

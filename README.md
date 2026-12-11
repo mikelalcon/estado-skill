@@ -56,7 +56,11 @@ Press Enter on a task, or click it, to open its card:
 └───────────────────────────────────────────────────────┘
 ```
 
-Click an open question and the agent asks it again in its chat, ready for your answer.
+Each open question shows its priority (P0 nothing can move until it is answered, P1 it
+blocks most of the work, P2 important but work goes on, P3 it can wait), the agent's pick
+and how sure it is (green from 80%, so you can just say "go ahead"). Click a question and
+the agent asks it again in its chat; press `→` for its card, where you can accept the
+pick, choose an option or reject it.
 `estado all` shows every project you track, with the ones waiting on you first.
 
 ## How it works
@@ -140,7 +144,8 @@ working, yellow stalled, red failed, magenta questions.
 | `j` / `k`, arrows | select the previous or next line in the focused window (scroll the card and timeline) |
 | `PgUp` / `PgDn` | move a window's height (page the card and timeline) |
 | mouse wheel | scroll the window under the pointer |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task, a decision or a recent event: open the task's card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `Enter`, click | on an open question, the default: when the agent is at least 90% sure of its pick, accept it; otherwise ask the question again in the agent's chat (💬 until delivered). On a task, a decision or a recent event: open the task's card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `→` | details: a question's card (why it is asked, the options, the agent's pick and how sure it is), or the task's card. On a question card: `y` accept the pick, `1`-`9` choose an option, `n` reject the pick, `a` ask again. The agent confirms your reply in chat before it records the answer |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
 | `Esc`, `←` | go back |
 | `t` | timeline |

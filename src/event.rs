@@ -85,8 +85,11 @@ pub enum Event {
         q: QId,
         why: String,
     },
+    /// The user, in the viewer, asked for the question again (`reply` none) or answered it
+    /// there; the agent confirms the reply in chat before recording the answer.
     Recalled {
         q: QId,
+        reply: Option<(ReplyKind, String)>,
     },
     Delivered {
         q: QId,
@@ -324,7 +327,14 @@ impl Event {
             Event::Answer { q, summary: t } | Event::Retire { q, why: t } => {
                 vec![word(q), text(t)]
             }
-            Event::Recalled { q } | Event::Delivered { q } => vec![word(q)],
+            Event::Recalled { q, reply } => {
+                let mut v = vec![word(q)];
+                if let Some((k, t)) = reply {
+                    v.extend([word(k.word()), text(t)]);
+                }
+                v
+            }
+            Event::Delivered { q } => vec![word(q)],
             Event::Pick { q, sure, text: t } => vec![word(q), word(format!("{sure}%")), text(t)],
             Event::QOption { q, text: t } | Event::Why { q, text: t } => vec![word(q), text(t)],
             Event::Priority { q, p } => vec![word(q), word(format!("P{p}"))],
@@ -450,7 +460,13 @@ impl Event {
                 q: a.q()?,
                 why: a.text()?,
             },
-            "QUESTION_RECALLED" => Event::Recalled { q: a.q()? },
+            "QUESTION_RECALLED" => Event::Recalled {
+                q: a.q()?,
+                reply: match a.word() {
+                    Some(k) => Some((ReplyKind::parse(&k)?, a.text()?)),
+                    None => None,
+                },
+            },
             "QUESTION_DELIVERED" => Event::Delivered { q: a.q()? },
             "QUESTION_PICK" => Event::Pick {
                 q: a.q()?,
@@ -558,5 +574,35 @@ pub fn parse_priority(s: &str) -> Option<u8> {
     match n.parse::<u8>() {
         Ok(p) if p <= 3 && !n.starts_with('+') => Some(p),
         _ => None,
+    }
+}
+
+/// How the user replied to a question from the viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyKind {
+    /// Took the agent's pick.
+    Accept,
+    /// Chose one of the offered options.
+    Choose,
+    /// Turned the agent's pick down.
+    Reject,
+}
+
+impl ReplyKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            ReplyKind::Accept => "accept",
+            ReplyKind::Choose => "option",
+            ReplyKind::Reject => "reject",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ReplyKind> {
+        match s {
+            "accept" => Some(ReplyKind::Accept),
+            "option" => Some(ReplyKind::Choose),
+            "reject" => Some(ReplyKind::Reject),
+            _ => None,
+        }
     }
 }

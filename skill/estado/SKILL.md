@@ -119,8 +119,10 @@ session-start summary tells you to keep `estado wait` running (Claude Code), and
 the main session (never in subagents): keep it running in the background (Bash with
 `run_in_background`). When it ends, do what it printed, then start it again. If it fails,
 tell the user once and don't restart it; if it says it's already running, leave it.
-What it prints is a question to put to the user again: ask it in plain words, labeled
-with its id (Q3), and when the user answers, `estado answer` as usual.
+What it prints is a question to put to the user again (ask it in plain words, labeled
+with its id), or their reply from the viewer: they accepted your pick or chose an option
+(confirm it in one line in chat, then `estado answer`), or rejected your pick (ask what
+they want instead).
 Other agents: don't run `estado wait`; a recalled question arrives with the user's next
 message, in the same form. `estado status` marks a recalled question as RECALLED until then.
 

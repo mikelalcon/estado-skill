@@ -19,10 +19,10 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use super::all::{self, ProjectSummary};
-use super::colors::styled;
+use super::colors::{priority_style, styled, sure_style};
 use super::glyphs::{self, ago, fit};
-use super::{card, plans, recent, timeline};
-use crate::cli::Cmd;
+use super::{card, plans, qcard, recent, timeline};
+use crate::cli::{Cmd, RecallHow};
 use crate::commands;
 use crate::event::Stall;
 use crate::ids::{DId, QId, TaskId};
@@ -52,6 +52,8 @@ enum Screen {
     All,
     /// The card of one task, opened from the project or a past-plan screen.
     Card(TaskId),
+    /// The card of one question, with the replies the user can send from it.
+    Question(QId),
 }
 
 /// What a line of the project screen stands for. Selection is by identity, so it survives
@@ -249,20 +251,48 @@ fn question_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
     plan.open_questions()
         .iter()
         .map(|q| {
-            let task = q.task.map(|t| format!("task {t} · ")).unwrap_or_default();
-            let right = format!("{task}{}", ago(q.asked, v.now));
+            let sure = q.pick.as_ref().map(|(s, _)| format!("{s}%"));
+            let mut right: Vec<String> = sure.iter().cloned().collect();
+            right.extend(q.task.map(|t| format!("task {t}")));
+            right.push(ago(q.asked, v.now));
             let mark = if q.recall_pending && !past {
                 format!(" {}", glyphs::RECALL)
             } else {
                 String::new()
             };
+            let prio = q.priority.map_or(String::new(), |p| format!("P{p} "));
+            let main = format!("{}{mark}  {}", q.q, q.text);
+            let pick = q
+                .pick
+                .as_ref()
+                .map_or(String::new(), |(_, p)| format!(" → {p}"));
+            let mut line = row(
+                &format!("{prio}{main}{pick}"),
+                &right.join(" · "),
+                width,
+                Style::new(),
+            );
+            // Priority in its color, the pick dim, the percentage in its color.
+            let left = line.spans.remove(0).content.into_owned();
+            let prio_style = q.priority.map_or(Style::new(), priority_style);
+            let mut spans = styled(
+                left,
+                &[(prio.len(), prio_style), (main.len(), Style::new())],
+                DIM,
+            )
+            .spans;
+            // What is left is the padding and the right text, when there is room for it.
+            if let Some((s, _)) = &q.pick
+                && line.spans.len() >= 2
+                && let Some(r) = line.spans.pop()
+            {
+                let pct = sure.as_ref().map_or(0, |p| p.len());
+                let right = styled(r.content.into_owned(), &[(pct, sure_style(*s))], DIM);
+                line.spans.extend(right.spans);
+            }
+            spans.extend(line.spans);
             BodyLine {
-                line: row(
-                    &format!("{}{mark}  {}", q.q, q.text),
-                    &right,
-                    width,
-                    Style::new(),
-                ),
+                line: Line::from(spans),
                 target: Some(Target::Question(q.q)),
             }
         })
@@ -582,6 +612,9 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     };
     let mut c: Vec<String> = if past {
         vec![
+            format!(
+                "[tab] window  [enter] open  [→] details  [Esc] back  [t] timeline  {long}  [q] quit"
+            ),
             format!("[tab] window  [enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {short}  [q] quit"),
@@ -589,6 +622,9 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
         ]
     } else {
         vec![
+            format!(
+                "[tab] window  [enter] open  [→] details  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
+            ),
             format!(
                 "[tab] window  [enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
@@ -936,12 +972,16 @@ impl App {
 
     /// A live reload may have shrunk the open card: keep its scroll inside it.
     fn clamp_card_scroll(&mut self) {
-        if let Screen::Card(id) = self.screen {
-            let max = self.card_plan().map_or(0, |p| {
+        let max = match self.screen {
+            Screen::Card(id) => self.card_plan().map_or(0, |p| {
                 card::max_scroll(p, id, &clock::now(), self.area, self.on_remote(id))
-            });
-            self.scroll = self.scroll.min(max);
-        }
+            }),
+            Screen::Question(q) => self.card_plan().map_or(0, |p| {
+                qcard::max_scroll(p, q, clock::now().timestamp(), self.area)
+            }),
+            _ => return,
+        };
+        self.scroll = self.scroll.min(max);
     }
 
     /// Re-read the log into the board.
@@ -1124,7 +1164,19 @@ impl App {
             return;
         };
         match t {
-            Target::Question(q) => self.recall(q),
+            // The default: take a pick the agent is at least 90% sure of, else ask again.
+            Target::Question(q) => {
+                let sure = p
+                    .questions
+                    .get(&q)
+                    .and_then(|x| x.pick.as_ref())
+                    .map(|x| x.0);
+                if sure.is_some_and(|s| s >= 90) {
+                    self.reply(q, Some(RecallHow::Accept), None);
+                } else {
+                    self.reply(q, None, None);
+                }
+            }
             Target::Task(id) => self.open_task(id),
             Target::Decision(d) => {
                 match p.decisions.iter().find(|x| x.d == d).and_then(|x| x.task) {
@@ -1150,6 +1202,36 @@ impl App {
         }
     }
 
+    /// → on a line: a question's card, else what Enter opens.
+    fn open_details(&mut self, t: Target) {
+        match t {
+            Target::Question(q) => {
+                if !matches!(self.screen, Screen::Project | Screen::PastPlan(_)) {
+                    return;
+                }
+                self.remember_card_origin();
+                self.screen = Screen::Question(q);
+                self.scroll = 0;
+            }
+            _ => self.activate(t),
+        }
+    }
+
+    fn remember_card_origin(&mut self) {
+        let plan = match self.screen {
+            Screen::PastPlan(i) => i,
+            _ => self.last_plan(),
+        };
+        self.card_from = Some(CardFrom {
+            screen: self.screen,
+            scrolls: self.scrolls,
+            focus: self.focus,
+            selected: self.selected,
+            sel_index: self.sel_index,
+            plan,
+        });
+    }
+
     /// Open the card of task `id`, remembering where to come back to.
     fn open_task(&mut self, id: TaskId) {
         if !matches!(self.screen, Screen::Project | Screen::PastPlan(_)) {
@@ -1169,14 +1251,7 @@ impl App {
             self.notice = Some(format!("task {id} was deleted"));
             return;
         }
-        self.card_from = Some(CardFrom {
-            screen: self.screen,
-            scrolls: self.scrolls,
-            focus: self.focus,
-            selected: self.selected,
-            sel_index: self.sel_index,
-            plan,
-        });
+        self.remember_card_origin();
         self.screen = Screen::Card(id);
         self.scroll = 0;
     }
@@ -1204,9 +1279,10 @@ impl App {
         self.board.plans.get(i)
     }
 
-    /// Ask the agent to put question `q` to the user again, through the same write path as
-    /// `estado recall`. Whatever the store says about `q` now, not what the screen showed.
-    fn recall(&mut self, q: QId) {
+    /// Pass the agent the user's reply to question `q` (`how` none: ask it again), through
+    /// the same write path as `estado recall`. Whatever the store says about `q` now, not what
+    /// the screen showed.
+    fn reply(&mut self, q: QId, how: Option<RecallHow>, n: Option<u8>) {
         if matches!(self.screen, Screen::PastPlan(_)) {
             self.notice = Some(format!(
                 "{q} belongs to an older plan and cannot be recalled"
@@ -1216,8 +1292,20 @@ impl App {
         let (Some(store), Some(root)) = (&self.store, &self.root) else {
             return;
         };
-        let notice = match commands::run_write(store, &Cmd::Recall { q }, root) {
-            Ok(_) => format!("{q} queued for the agent"),
+        let notice = match commands::run_write(store, &Cmd::Recall { q, how, n }, root) {
+            Ok(_) => match how {
+                None => format!("{q} queued for the agent"),
+                Some(RecallHow::Accept) => {
+                    format!("{q}: pick accepted; the agent confirms it in chat")
+                }
+                Some(RecallHow::Reject) => {
+                    format!("{q}: pick rejected; the agent asks what you want")
+                }
+                Some(RecallHow::Option) => format!(
+                    "{q}: option {} sent; the agent confirms it in chat",
+                    n.unwrap_or(0)
+                ),
+            },
             Err(CmdError::Usage(m)) if m.contains("is not open") => {
                 format!("{q} is no longer open")
             }
@@ -1313,6 +1401,12 @@ impl App {
                 }
             }
             Screen::Plans => plans::render_plans(f, area, &self.board, self.cursor),
+            Screen::Question(q) => {
+                if let Some(p) = self.card_plan() {
+                    let live = self.card_from.is_some_and(|c| c.screen == Screen::Project);
+                    qcard::render(f, area, p, q, clock::now().timestamp(), self.scroll, live);
+                }
+            }
             Screen::Card(id) => {
                 if let Some(p) = self.card_plan() {
                     card::render(
@@ -1358,8 +1452,28 @@ impl App {
             Screen::Card(id) => self.card_plan().map_or(0, |p| {
                 card::max_scroll(p, id, &clock::now(), area, self.on_remote(id))
             }),
+            Screen::Question(q) => self.card_plan().map_or(0, |p| {
+                qcard::max_scroll(p, q, clock::now().timestamp(), area)
+            }),
             Screen::Plans | Screen::All => 0,
         };
+        if let Screen::Question(q) = self.screen {
+            let how = match k.code {
+                KeyCode::Char('y') => Some((Some(RecallHow::Accept), None)),
+                KeyCode::Char('n') => Some((Some(RecallHow::Reject), None)),
+                KeyCode::Char('a') => Some((None, None)),
+                KeyCode::Char(c @ '1'..='9') => {
+                    Some((Some(RecallHow::Option), Some(c as u8 - b'0')))
+                }
+                _ => None,
+            };
+            if let Some((how, n)) = how {
+                // Back on the list, where the 💬 shows the reply is on its way.
+                self.close_card();
+                self.reply(q, how, n);
+                return false;
+            }
+        }
         let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
         let up = matches!(k.code, KeyCode::Char('k') | KeyCode::Up);
         let lists = matches!(self.screen, Screen::Project | Screen::PastPlan(_));
@@ -1370,7 +1484,7 @@ impl App {
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             // Left arrow is a second Back key.
             KeyCode::Esc | KeyCode::Left => match self.screen {
-                Screen::Card(_) => self.close_card(),
+                Screen::Card(_) | Screen::Question(_) => self.close_card(),
                 Screen::Project if self.from_all => self.enter_all(),
                 Screen::Project | Screen::All => {}
                 Screen::PastPlan(_) => self.go(Screen::Plans),
@@ -1394,16 +1508,32 @@ impl App {
                 let p = self.page();
                 self.move_selection(if k.code == KeyCode::PageDown { p } else { -p });
             }
-            KeyCode::PageDown if matches!(self.screen, Screen::Card(_) | Screen::Timeline(_)) => {
+            KeyCode::PageDown
+                if matches!(
+                    self.screen,
+                    Screen::Card(_) | Screen::Question(_) | Screen::Timeline(_)
+                ) =>
+            {
                 self.scroll = (self.scroll + page).min(max);
             }
-            KeyCode::PageUp if matches!(self.screen, Screen::Card(_) | Screen::Timeline(_)) => {
+            KeyCode::PageUp
+                if matches!(
+                    self.screen,
+                    Screen::Card(_) | Screen::Question(_) | Screen::Timeline(_)
+                ) =>
+            {
                 self.scroll = self.scroll.saturating_sub(page);
             }
             KeyCode::Enter if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
                 self.reconcile_selection();
                 if let Some(t) = self.selected {
                     self.activate(t);
+                }
+            }
+            KeyCode::Right if lists => {
+                self.reconcile_selection();
+                if let Some(t) = self.selected {
+                    self.open_details(t);
                 }
             }
             KeyCode::Tab if lists => self.cycle_focus(1),
@@ -1417,7 +1547,7 @@ impl App {
                     self.go(Screen::Project);
                 }
             }
-            _ if matches!(self.screen, Screen::Card(_)) && !(down || up) => {}
+            _ if matches!(self.screen, Screen::Card(_) | Screen::Question(_)) && !(down || up) => {}
             _ if down => self.scroll = (self.scroll + 1).min(max),
             _ if up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('t') => {
@@ -2794,6 +2924,118 @@ pub(crate) mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let l = lines(t.backend().buffer());
         assert!(!l.iter().any(|s| s.contains(" Tasks ")), "{l:#?}");
+    }
+
+    fn pick_log() -> String {
+        format!(
+            "{SEL_LOG}{T}5+00:00 QUESTION_PICK Q1 95% \"keep\"\n\
+{T}5+00:00 QUESTION_PICK Q2 60% \"drop\"\n\
+{T}5+00:00 QUESTION_OPTION Q2 \"keep\"\n\
+{T}5+00:00 QUESTION_OPTION Q2 \"drop\"\n\
+{T}5+00:00 QUESTION_PRIORITY Q2 P0\n"
+        )
+    }
+
+    #[test]
+    fn question_rows_show_priority_pick_and_how_sure() {
+        let (_d, app) = app_with(&pick_log());
+        let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let l = lines(buf);
+        let q2 = l.iter().position(|s| s.contains("Drop it?")).unwrap();
+        let q1 = l.iter().position(|s| s.contains("Keep it?")).unwrap();
+        assert!(q2 < q1, "P0 first: {l:#?}");
+        assert!(l[q2].contains("P0 Q2  Drop it? → drop"), "{l:#?}");
+        assert!(l[q2].contains("60% · task 2 · "), "{l:#?}");
+        assert!(
+            l[q1].contains("Q1  Keep it? → keep") && l[q1].contains("95% · task 1"),
+            "{l:#?}"
+        );
+        let col = |row: usize, needle: &str| {
+            let x = l[row][..l[row].find(needle).unwrap()].width() as u16;
+            buf[(x, row as u16)].fg
+        };
+        assert_eq!(col(q2, "P0"), Color::Red);
+        assert_eq!(col(q2, "60%"), Color::Yellow);
+        assert_eq!(col(q1, "95%"), Color::Green);
+        assert_eq!(col(q2, "drop"), Color::DarkGray);
+    }
+
+    #[test]
+    fn enter_takes_a_sure_pick_and_otherwise_asks_again() {
+        let (d, mut app) = app_with(&pick_log());
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.selected, Some(q(2)), "P0 first");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            log_text(&d).ends_with("QUESTION_RECALLED Q2\n"),
+            "60%: ask again"
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(q(1)));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            log_text(&d).ends_with("QUESTION_RECALLED Q1 accept \"keep\"\n"),
+            "95%: take the pick"
+        );
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Q1: pick accepted; the agent confirms it in chat")
+        );
+    }
+
+    #[test]
+    fn right_arrow_opens_the_question_card_and_its_keys_reply() {
+        let (d, mut app) = app_with(&pick_log());
+        press(&mut app, KeyCode::BackTab);
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.screen, Screen::Question(QId(2)));
+        let l = screen_lines(&app);
+        assert!(
+            l[0].starts_with("┌ Q2 P0 ") && l[0].contains("60% sure"),
+            "{l:#?}"
+        );
+        // Back writes nothing.
+        press(&mut app, KeyCode::Left);
+        assert_eq!((app.screen, app.selected), (Screen::Project, Some(q(2))));
+        assert_eq!(log_text(&d), before);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.screen, Screen::Project);
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q2 option \"2. drop\"\n"));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q2 reject \"drop\"\n"));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('9'));
+        assert_eq!(app.screen, Screen::Project);
+        assert!(
+            app.notice.as_deref().unwrap().contains("2 options"),
+            "{:?}",
+            app.notice
+        );
+        // On a task, → opens its card.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+    }
+
+    #[test]
+    fn a_past_plan_question_card_sends_nothing() {
+        let (d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::BackTab);
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(screen_lines(&app).last().unwrap(), "[Esc] back  [q] quit");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(log_text(&d), before);
+        assert!(app.notice.as_deref().unwrap().contains("older plan"));
     }
 
     #[test]

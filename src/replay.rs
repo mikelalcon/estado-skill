@@ -56,6 +56,8 @@ pub struct Question {
     pub asked: Ts,
     /// The user asked (in the viewer) for this question to be asked again, and it was not delivered yet.
     pub recall_pending: bool,
+    /// With `recall_pending`: the reply the user gave in the viewer, if any.
+    pub reply: Option<(crate::event::ReplyKind, String)>,
     /// The asking agent's pick and how sure it is, 0-100 (latest `QUESTION_PICK`).
     pub pick: Option<(u8, String)>,
     /// Choices offered with the question, in order.
@@ -392,6 +394,7 @@ impl Plan {
                         state: QState::Open,
                         asked: at,
                         recall_pending: false,
+                        reply: None,
                         pick: None,
                         options: Vec::new(),
                         why: None,
@@ -431,14 +434,16 @@ impl Plan {
                     question.recall_pending = false;
                 }
             }
-            Event::Recalled { q } => {
+            Event::Recalled { q, reply } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.recall_pending = true;
+                    question.reply = reply.clone();
                 }
             }
             Event::Delivered { q } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.recall_pending = false;
+                    question.reply = None;
                 }
             }
             Event::Decide { d, q, task, text } => {
@@ -879,7 +884,10 @@ mod tests {
                 q: QId(3),
                 why: "moot".into(),
             },
-            Event::Recalled { q: QId(3) },
+            Event::Recalled {
+                q: QId(3),
+                reply: None,
+            },
             Event::Delivered { q: QId(3) },
             Event::Decide {
                 d: DId(2),

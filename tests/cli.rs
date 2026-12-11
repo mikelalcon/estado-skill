@@ -469,15 +469,15 @@ fn check_rejects_delivery_without_pending_recall() {
     let q = "Q1".parse().unwrap();
     let b = replay(&parse_all(&base));
     assert!(check(&b, &Event::Delivered { q }).is_err());
-    assert!(check(&b, &Event::Recalled { q }).is_ok());
+    assert!(check(&b, &Event::Recalled { q, reply: None }).is_ok());
     let b = replay(&parse_all(&format!("{base}{t} QUESTION_RECALLED Q1\n")));
     assert!(check(&b, &Event::Delivered { q }).is_ok());
-    assert!(check(&b, &Event::Recalled { q }).is_ok());
+    assert!(check(&b, &Event::Recalled { q, reply: None }).is_ok());
     let b = replay(&parse_all(&format!(
         "{base}{t} QUESTION_RECALLED Q1\n{t} QUESTION_ANSWERED Q1 \"x\"\n"
     )));
     assert!(check(&b, &Event::Delivered { q }).is_err());
-    assert!(check(&b, &Event::Recalled { q }).is_err());
+    assert!(check(&b, &Event::Recalled { q, reply: None }).is_err());
 }
 
 // ---- estado wait ----

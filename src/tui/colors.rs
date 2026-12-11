@@ -58,3 +58,24 @@ pub fn styled(text: String, parts: &[(usize, Style)], rest: Style) -> Line<'stat
     }
     Line::from(spans)
 }
+
+/// A question's priority: P0 red and bold, P1 yellow, P2 the default, P3 dim.
+pub fn priority_style(p: u8) -> Style {
+    match p {
+        0 => Style::new()
+            .fg(Color::Red)
+            .add_modifier(ratatui::style::Modifier::BOLD),
+        1 => Style::new().fg(Color::Yellow),
+        2 => Style::new(),
+        _ => Style::new().fg(Color::DarkGray),
+    }
+}
+
+/// How sure the agent is of its pick: green from 80%, yellow from 50%, red below.
+pub fn sure_style(sure: u8) -> Style {
+    Style::new().fg(match sure {
+        80.. => Color::Green,
+        50.. => Color::Yellow,
+        _ => Color::Red,
+    })
+}
