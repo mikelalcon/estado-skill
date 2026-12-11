@@ -476,6 +476,9 @@ fn parts(v: &ProjectView, area: Rect) -> Parts {
         }
     }
     hs[1] = avail.saturating_sub(hs.iter().sum());
+    if hs[1] < MIN_BOX {
+        hs[1] = 0;
+    }
     let mut y = area.y + 1;
     let mut windows = Vec::new();
     for (i, pane) in Pane::ALL.into_iter().enumerate() {
@@ -914,8 +917,13 @@ impl App {
         };
         let changed = log_stamp(&store.log_path()) != self.stamp;
         if changed {
+            // A selection in view stays in view; one the wheel scrolled away from stays put.
+            let in_view = self.selection_in_view();
             self.reload_board();
             self.reconcile_selection();
+            if in_view {
+                self.follow();
+            }
             self.clamp_card_scroll();
             return true;
         }
@@ -980,6 +988,12 @@ impl App {
     /// The focus moves to Tasks when its window is gone.
     fn reconcile_selection(&mut self) {
         let Some(v) = self.project_view() else { return };
+        // Window contents may have shrunk: keep every stored scroll inside its window.
+        let maxes = Pane::ALL.map(|p| pane_size(&v, self.area, p).1);
+        for (s, max) in self.scrolls.iter_mut().zip(maxes) {
+            *s = (*s).min(max);
+        }
+        let Some(v) = self.project_view() else { return };
         let focus = focused(&v, self.area);
         let Some(sel) = self.selected else {
             self.focus = focus;
@@ -992,18 +1006,40 @@ impl App {
                 self.sel_index = i;
                 self.focus = pane;
             }
-            None => {
-                let ts = if pane == focus {
-                    ts
-                } else {
-                    pane_targets(&v, self.area, focus)
-                };
+            None if pane == focus => {
                 let i = self.sel_index.min(ts.len().saturating_sub(1));
                 self.selected = ts.get(i).copied();
                 self.sel_index = i;
-                self.focus = focus;
             }
+            // Its window is gone: the focused one's first line in view.
+            None => self.focus_pane(focus),
         }
+    }
+
+    /// Focus `pane` and select its first line in view (nothing when it has no lines).
+    fn focus_pane(&mut self, pane: Pane) {
+        let Some(v) = self.project_view() else { return };
+        let ts = pane_targets(&v, self.area, pane);
+        let first = (self.scrolls[pane.index()] as usize).min(ts.len().saturating_sub(1));
+        self.focus = pane;
+        self.selected = ts.get(first).copied();
+        self.sel_index = first;
+    }
+
+    /// Is the selected line inside its window's view?
+    fn selection_in_view(&self) -> bool {
+        let (Some(v), Some(sel)) = (self.project_view(), self.selected) else {
+            return false;
+        };
+        let p = parts(&v, self.area);
+        p.window(Pane::of(sel)).is_some_and(|w| {
+            w.lines
+                .iter()
+                .position(|l| l.target == Some(sel))
+                .is_some_and(|i| {
+                    i >= w.scroll as usize && i < w.scroll as usize + w.inner.height as usize
+                })
+        })
     }
 
     /// Select `t` and focus its window.
@@ -1075,11 +1111,7 @@ impl App {
         let cur = focused(&v, self.area);
         let at = ps.iter().position(|p| *p == cur).unwrap_or(0) as i32;
         let pane = ps[(at + dir).rem_euclid(ps.len() as i32) as usize];
-        let ts = pane_targets(&v, self.area, pane);
-        let first = (self.scrolls[pane.index()] as usize).min(ts.len().saturating_sub(1));
-        self.focus = pane;
-        self.selected = ts.get(first).copied();
-        self.sel_index = first;
+        self.focus_pane(pane);
     }
 
     /// Enter or click on a selected line.
@@ -1160,6 +1192,7 @@ impl App {
                 self.sel_index = c.sel_index;
                 self.scroll = 0;
                 self.reconcile_selection();
+                self.follow();
             }
             None => self.go(Screen::Project),
         }
@@ -1228,10 +1261,11 @@ impl App {
                 self.notice = None;
                 self.pressed = None;
                 if let Some((pane, target)) = over {
-                    self.focus = pane;
                     self.pressed = target;
-                    if let Some(t) = target {
-                        self.select(t);
+                    match target {
+                        Some(t) => self.select(t),
+                        // A border or an empty row: that window, its first line in view.
+                        None => self.focus_pane(pane),
                     }
                 }
             }
@@ -2245,20 +2279,19 @@ pub(crate) mod tests {
             .iter()
             .position(|s| s.starts_with('┃') && bare(s).is_empty())
             .expect("an empty row in the Tasks window") as u16;
-        // Window borders, an empty row, the footer and points off the screen select nothing.
-        for y in [
-            row_of(&app, "Open questions"),
-            row_of(&app, " Tasks "),
-            empty,
-            row_of(&app, "[enter]"),
-        ] {
-            click(&mut app, 4, y);
-            assert_eq!(app.selected, None, "row {y}");
+        // The footer and points off the screen do nothing.
+        for (x, y) in [(4, row_of(&app, "[enter]")), (200, 3), (4, 500)] {
+            click(&mut app, x, y);
+            assert_eq!(app.selected, None, "{x},{y}");
         }
-        click(&mut app, 200, 3);
-        click(&mut app, 4, 500);
-        assert_eq!((app.selected, recalled(&d)), (None, 0));
-        assert_eq!(app.screen, Screen::Project);
+        // A border or an empty row focuses its window and selects its first line in view;
+        // it activates nothing.
+        let y = row_of(&app, "Open questions");
+        click(&mut app, 4, y);
+        assert_eq!((app.focus, app.selected), (Pane::Questions, Some(q(1))));
+        click(&mut app, 4, empty);
+        assert_eq!((app.focus, app.selected), (Pane::Tasks, Some(task(1))));
+        assert_eq!((recalled(&d), app.screen), (0, Screen::Project));
         let y = row_of(&app, "Keep it?");
         click(&mut app, 4, y);
         assert_eq!((app.selected, app.focus), (Some(q(1)), Pane::Questions));
@@ -2324,6 +2357,14 @@ pub(crate) mod tests {
         let l = screen_lines(&app);
         assert!(l.iter().any(|s| s.contains("task number 30")), "{l:#?}");
         press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, Some(task(17)));
+        // The card returns to the same place in the scrolled window.
+        let scroll = app.scrolls[Pane::Tasks.index()];
+        assert!(scroll > 0);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(17)));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.scrolls[Pane::Tasks.index()], scroll);
         assert_eq!(app.selected, Some(task(17)));
     }
 
@@ -2449,7 +2490,6 @@ pub(crate) mod tests {
     fn enter_on_task_opens_card_and_esc_returns_with_selection_and_scroll() {
         let (d, mut app) = app_with(SEL_LOG);
         press(&mut app, KeyCode::Char('j'));
-        app.scrolls[Pane::Decisions.index()] = 2;
         let before = log_text(&d);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
@@ -2459,12 +2499,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::Project);
-        assert_eq!(app.selected, Some(task(1)));
-        assert_eq!(
-            app.scrolls[Pane::Decisions.index()],
-            2,
-            "window scrolls come back"
-        );
+        assert_eq!((app.selected, app.focus), (Some(task(1)), Pane::Tasks));
         assert_eq!(log_text(&d), before);
         // A click on a task opens it too.
         app.scroll = 0;
@@ -2657,6 +2692,97 @@ pub(crate) mod tests {
         assert_eq!(app.selected, Some(task(2)));
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.selected, Some(task(2)));
+    }
+
+    #[test]
+    fn a_click_on_a_border_or_empty_row_focuses_that_window_for_good() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(task(1)));
+        let y = row_of(&app, "Decisions (1)");
+        click(&mut app, 4, y);
+        assert_eq!(
+            (app.focus, app.selected),
+            (Pane::Decisions, Some(Target::Decision(DId(1))))
+        );
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.focus,
+            Pane::Decisions,
+            "a key does not send the focus back"
+        );
+        assert_eq!(app.screen, Screen::Project);
+    }
+
+    #[test]
+    fn a_reload_keeps_a_visible_selection_in_view() {
+        let (d, mut app) = app_with(&many_tasks_log(30));
+        // 20 rows, one question: Tasks shows 13 lines. Select the last one in view.
+        for _ in 0..13 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.selected, Some(task(13)));
+        let row = |app: &App| {
+            screen_lines(app)
+                .iter()
+                .position(|s| s.contains("task number 13 "))
+        };
+        assert!(row(&app).is_some());
+        let mut more = String::new();
+        for q in 2..=4 {
+            more.push_str(&format!(
+                "2026-12-10T15:11:0{q}+00:00 OPEN_QUESTION Q{q} 1 \"more {q}?\"\n"
+            ));
+        }
+        append(&d, &more);
+        assert!(app.poll_log());
+        assert_eq!(app.selected, Some(task(13)));
+        assert!(row(&app).is_some(), "{:#?}", screen_lines(&app));
+        // A selection the wheel scrolled away from stays where the user left the view.
+        for _ in 0..10 {
+            wheel(&mut app, MouseEventKind::ScrollDown);
+        }
+        let scroll = app.scrolls[Pane::Tasks.index()];
+        append(&d, "2026-12-10T15:12:00+00:00 TASK_STARTED 30\n");
+        assert!(app.poll_log());
+        assert_eq!(app.scrolls[Pane::Tasks.index()], scroll);
+    }
+
+    #[test]
+    fn stored_scrolls_shrink_with_their_window() {
+        let mut log = String::from("# estado log v1\n2026-12-10T15:00:00+00:00 NEW_TASK 1 \"A\"\n");
+        for q in 1..=10 {
+            log.push_str(&format!(
+                "2026-12-10T15:01:{q:02}+00:00 OPEN_QUESTION Q{q} 1 \"question {q}\"\n"
+            ));
+        }
+        let (d, mut app) = app_with(&log);
+        press(&mut app, KeyCode::BackTab);
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert!(app.scrolls[Pane::Questions.index()] > 1);
+        let mut gone = String::new();
+        for q in 1..=6 {
+            gone.push_str(&format!(
+                "2026-12-10T15:02:0{q}+00:00 QUESTION_ANSWERED Q{q} \"ok\"\n"
+            ));
+        }
+        append(&d, &gone);
+        app.poll_log();
+        let v = app.project_view().unwrap();
+        let max = pane_size(&v, app.area, Pane::Questions).1;
+        assert!(app.scrolls[Pane::Questions.index()] <= max);
+    }
+
+    #[test]
+    fn a_tasks_window_too_short_for_a_line_is_not_drawn() {
+        let log = format!("{SEL_LOG}{T}5+00:00 SESSION claude abc\n");
+        let (_d, app) = app_with(&log);
+        let mut t = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(!l.iter().any(|s| s.contains(" Tasks ")), "{l:#?}");
     }
 
     #[test]
