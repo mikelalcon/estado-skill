@@ -1264,7 +1264,11 @@ impl App {
                     self.pressed = target;
                     match target {
                         Some(t) => self.select(t),
-                        // A border or an empty row: that window, its first line in view.
+                        // A border or an empty row of the window the selection is in: just
+                        // focus it. Of another window: its first line in view.
+                        None if self.selected.is_some_and(|s| Pane::of(s) == pane) => {
+                            self.focus = pane;
+                        }
                         None => self.focus_pane(pane),
                     }
                 }
@@ -2291,6 +2295,13 @@ pub(crate) mod tests {
         assert_eq!((app.focus, app.selected), (Pane::Questions, Some(q(1))));
         click(&mut app, 4, empty);
         assert_eq!((app.focus, app.selected), (Pane::Tasks, Some(task(1))));
+        press(&mut app, KeyCode::Char('j'));
+        click(&mut app, 4, empty);
+        assert_eq!(
+            app.selected,
+            Some(task(2)),
+            "a blank row of its own window keeps it"
+        );
         assert_eq!((recalled(&d), app.screen), (0, Screen::Project));
         let y = row_of(&app, "Keep it?");
         click(&mut app, 4, y);
