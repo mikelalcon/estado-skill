@@ -1,6 +1,7 @@
 pub mod all;
 pub mod card;
 pub mod colors;
+pub mod dcard;
 pub mod glyphs;
 pub mod plans;
 pub mod project;

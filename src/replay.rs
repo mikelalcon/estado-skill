@@ -75,6 +75,8 @@ pub struct Decision {
     pub task: Option<TaskId>,
     pub text: String,
     pub at: Ts,
+    /// Alternatives not taken, each with why not.
+    pub alts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -453,7 +455,13 @@ impl Plan {
                     task: *task,
                     text: text.clone(),
                     at,
+                    alts: Vec::new(),
                 });
+            }
+            Event::DecisionAlt { d, text } => {
+                if let Some(x) = self.decisions.iter_mut().find(|x| x.d == *d) {
+                    x.alts.push(text.clone());
+                }
             }
             Event::Session { agent, id, folder } => {
                 self.sessions.push(Session {

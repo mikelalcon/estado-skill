@@ -65,6 +65,7 @@ spellings alike. `[x]` marks an optional argument.
 | `QUESTION_WHY` | Qn "text" | why Qn is asked (latest wins) |
 | `QUESTION_PRIORITY` | Qn P0-P3 | how urgent the answer is: P0 nothing can move, P1 blocks most or critical work, P2 important but work goes on, P3 can wait (latest wins) |
 | `DECISION` | Dn [Qn] [task] "decision and why" | a recorded decision |
+| `DECISION_ALT` | Dn "alternative: why not" | an alternative decision Dn did not take; they add up in order |
 | `SESSION` | agent session-id ["start folder"] | an agent session worked here (resume: `cd "start folder"`) |
 | `BACKFILL_START` | "how it was reconstructed" | following lines were reconstructed by `estado import` |
 | `BACKFILL_END` | count | end of the reconstructed block |

@@ -319,6 +319,9 @@ fn render_in(
             quote(&d.text),
             when(d.at, tz)
         ));
+        for a in &d.alts {
+            out.push(format!("  - not chosen: {}", quote(a)));
+        }
     }
     out.push(String::new());
 

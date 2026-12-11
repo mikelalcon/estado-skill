@@ -119,6 +119,11 @@ pub enum Event {
     DetailOff {
         reason: Option<String>,
     },
+    /// An alternative a decision did not take, and why (they add up, in order).
+    DecisionAlt {
+        d: DId,
+        text: String,
+    },
     /// The asking agent's pick for an open question and how sure it is (latest wins).
     Pick {
         q: QId,
@@ -197,6 +202,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "QUESTION_RECALLED",
     "QUESTION_DELIVERED",
     "QUESTION_PICK",
+    "DECISION_ALT",
     "QUESTION_OPTION",
     "QUESTION_WHY",
     "QUESTION_PRIORITY",
@@ -251,6 +257,7 @@ impl Event {
             Event::Recalled { .. } => "QUESTION_RECALLED",
             Event::Delivered { .. } => "QUESTION_DELIVERED",
             Event::Pick { .. } => "QUESTION_PICK",
+            Event::DecisionAlt { .. } => "DECISION_ALT",
             Event::QOption { .. } => "QUESTION_OPTION",
             Event::Why { .. } => "QUESTION_WHY",
             Event::Priority { .. } => "QUESTION_PRIORITY",
@@ -338,6 +345,7 @@ impl Event {
             Event::Pick { q, sure, text: t } => vec![word(q), word(format!("{sure}%")), text(t)],
             Event::QOption { q, text: t } | Event::Why { q, text: t } => vec![word(q), text(t)],
             Event::Priority { q, p } => vec![word(q), word(format!("P{p}"))],
+            Event::DecisionAlt { d, text: t } => vec![word(d), text(t)],
             Event::Decide {
                 d,
                 q,
@@ -479,6 +487,10 @@ impl Event {
             },
             "QUESTION_WHY" => Event::Why {
                 q: a.q()?,
+                text: a.text()?,
+            },
+            "DECISION_ALT" => Event::DecisionAlt {
+                d: a.d()?,
                 text: a.text()?,
             },
             "QUESTION_PRIORITY" => Event::Priority {

@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use super::all::{self, ProjectSummary};
 use super::colors::{priority_style, styled, sure_style};
 use super::glyphs::{self, ago, fit};
-use super::{card, plans, qcard, recent, timeline};
+use super::{card, dcard, plans, qcard, recent, timeline};
 use crate::cli::{Cmd, RecallHow};
 use crate::commands;
 use crate::event::Stall;
@@ -54,6 +54,8 @@ enum Screen {
     Card(TaskId),
     /// The card of one question, with the replies the user can send from it.
     Question(QId),
+    /// The card of one decision: what was decided and what was not chosen.
+    Decision(DId),
 }
 
 /// What a line of the project screen stands for. Selection is by identity, so it survives
@@ -979,6 +981,9 @@ impl App {
             Screen::Question(q) => self.card_plan().map_or(0, |p| {
                 qcard::max_scroll(p, q, clock::now().timestamp(), self.area)
             }),
+            Screen::Decision(d) => self.card_plan().map_or(0, |p| {
+                dcard::max_scroll(p, d, clock::now().timestamp(), self.area)
+            }),
             _ => return,
         };
         self.scroll = self.scroll.min(max);
@@ -1178,13 +1183,14 @@ impl App {
                 }
             }
             Target::Task(id) => self.open_task(id),
-            Target::Decision(d) => {
-                match p.decisions.iter().find(|x| x.d == d).and_then(|x| x.task) {
-                    Some(id) => self.open_task(id),
-                    None => self.notice = Some(format!("{d} is not about a task")),
-                }
-            }
+            Target::Decision(d) => self.open_decision(d),
             Target::Event(i) => {
+                if let Some(crate::event::Event::Decide { d, .. }) =
+                    p.timeline.get(i).and_then(|it| it.event.as_ref())
+                {
+                    let d = *d;
+                    return self.open_decision(d);
+                }
                 let task = p
                     .timeline
                     .get(i)
@@ -1215,6 +1221,15 @@ impl App {
             }
             _ => self.activate(t),
         }
+    }
+
+    fn open_decision(&mut self, d: DId) {
+        if !matches!(self.screen, Screen::Project | Screen::PastPlan(_)) {
+            return;
+        }
+        self.remember_card_origin();
+        self.screen = Screen::Decision(d);
+        self.scroll = 0;
     }
 
     fn remember_card_origin(&mut self) {
@@ -1401,6 +1416,11 @@ impl App {
                 }
             }
             Screen::Plans => plans::render_plans(f, area, &self.board, self.cursor),
+            Screen::Decision(d) => {
+                if let Some(p) = self.card_plan() {
+                    dcard::render(f, area, p, d, clock::now().timestamp(), self.scroll);
+                }
+            }
             Screen::Question(q) => {
                 if let Some(p) = self.card_plan() {
                     let live = self.card_from.is_some_and(|c| c.screen == Screen::Project);
@@ -1455,6 +1475,9 @@ impl App {
             Screen::Question(q) => self.card_plan().map_or(0, |p| {
                 qcard::max_scroll(p, q, clock::now().timestamp(), area)
             }),
+            Screen::Decision(d) => self.card_plan().map_or(0, |p| {
+                dcard::max_scroll(p, d, clock::now().timestamp(), area)
+            }),
             Screen::Plans | Screen::All => 0,
         };
         if let Screen::Question(q) = self.screen {
@@ -1484,7 +1507,7 @@ impl App {
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             // Left arrow is a second Back key.
             KeyCode::Esc | KeyCode::Left => match self.screen {
-                Screen::Card(_) | Screen::Question(_) => self.close_card(),
+                Screen::Card(_) | Screen::Question(_) | Screen::Decision(_) => self.close_card(),
                 Screen::Project if self.from_all => self.enter_all(),
                 Screen::Project | Screen::All => {}
                 Screen::PastPlan(_) => self.go(Screen::Plans),
@@ -1511,7 +1534,10 @@ impl App {
             KeyCode::PageDown
                 if matches!(
                     self.screen,
-                    Screen::Card(_) | Screen::Question(_) | Screen::Timeline(_)
+                    Screen::Card(_)
+                        | Screen::Question(_)
+                        | Screen::Decision(_)
+                        | Screen::Timeline(_)
                 ) =>
             {
                 self.scroll = (self.scroll + page).min(max);
@@ -1519,7 +1545,10 @@ impl App {
             KeyCode::PageUp
                 if matches!(
                     self.screen,
-                    Screen::Card(_) | Screen::Question(_) | Screen::Timeline(_)
+                    Screen::Card(_)
+                        | Screen::Question(_)
+                        | Screen::Decision(_)
+                        | Screen::Timeline(_)
                 ) =>
             {
                 self.scroll = self.scroll.saturating_sub(page);
@@ -1547,7 +1576,24 @@ impl App {
                     self.go(Screen::Project);
                 }
             }
-            _ if matches!(self.screen, Screen::Card(_) | Screen::Question(_)) && !(down || up) => {}
+            KeyCode::Enter if matches!(self.screen, Screen::Decision(_)) => {
+                let task = match self.screen {
+                    Screen::Decision(d) => self
+                        .card_plan()
+                        .and_then(|p| p.decisions.iter().find(|x| x.d == d))
+                        .and_then(|x| x.task),
+                    _ => None,
+                };
+                if let Some(id) = task {
+                    // The task card goes back to the list, not to the decision.
+                    self.close_card();
+                    self.open_task(id);
+                }
+            }
+            _ if matches!(
+                self.screen,
+                Screen::Card(_) | Screen::Question(_) | Screen::Decision(_)
+            ) && !(down || up) => {}
             _ if down => self.scroll = (self.scroll + 1).min(max),
             _ if up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('t') => {
@@ -2448,26 +2494,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_decision_or_a_recent_event_opens_its_task() {
+    fn decisions_open_their_card_and_events_their_task() {
         let (d, mut app) = app_with(SEL_LOG);
         app.recent = 5;
         let before = log_text(&d);
         let y = row_of(&app, "D1  chose beta");
         click(&mut app, 4, y);
-        assert_eq!(
-            app.screen,
-            Screen::Card(TaskId::top(2)),
-            "D1 is about task 2"
-        );
+        assert_eq!(app.screen, Screen::Decision(DId(1)));
+        // Enter on the card opens the task it is about; Esc goes back to the list.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(2)));
         press(&mut app, KeyCode::Esc);
         assert_eq!(
-            (app.selected, app.focus),
-            (Some(Target::Decision(DId(1))), Pane::Decisions)
+            (app.screen, app.selected, app.focus),
+            (
+                Screen::Project,
+                Some(Target::Decision(DId(1))),
+                Pane::Decisions
+            )
         );
-        // In Recent, the newest event first: the decision about task 2.
+        // In Recent, the newest event first: the decision, which opens its card.
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Pane::Recent);
         assert_eq!(app.selected, Some(Target::Event(4)));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Decision(DId(1)));
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
@@ -2477,14 +2529,14 @@ pub(crate) mod tests {
             "Q1 was asked about task 1"
         );
         assert_eq!(log_text(&d), before, "opening cards writes nothing");
-        // A decision with no task says so.
+        // A decision with no task: its card, and Enter there stays put.
         let (_d2, mut app) = app_with(&format!("{SEL_LOG}{T}5+00:00 DECISION D2 \"general\"\n"));
         let y = row_of(&app, "D2  general");
         click(&mut app, 4, y);
-        assert_eq!(app.screen, Screen::Project);
-        assert_eq!(app.notice.as_deref(), Some("D2 is not about a task"));
+        assert_eq!(app.screen, Screen::Decision(DId(2)));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Decision(DId(2)));
     }
-
     #[test]
     fn page_keys_move_a_window_height() {
         let (_d, mut app) = app_with(&many_tasks_log(30));

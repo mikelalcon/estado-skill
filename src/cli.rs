@@ -202,8 +202,12 @@ pub enum Cmd {
     Wait,
     /// Record a decision; prints the new id
     Decide {
-        #[arg(num_args = 1..=3, allow_hyphen_values = true, value_name = "[QID] [TASK] TEXT")]
+        /// Text starting with `-` goes after `--`, so the flags after it still parse.
+        #[arg(num_args = 1..=3, value_name = "[QID] [TASK] TEXT")]
         args: Vec<String>,
+        /// An alternative not taken, and why not (repeat)
+        #[arg(long = "alt", allow_hyphen_values = true, value_name = "TEXT")]
+        alts: Vec<String>,
     },
     /// Backfill the log from a file of reconstructed history
     Import {

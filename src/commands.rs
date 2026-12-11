@@ -196,6 +196,13 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::DecisionAlt { d, text } => {
+            if !plan.decisions.iter().any(|x| x.d == *d) {
+                return usage(format!("unknown decision {d} in the current plan"));
+            }
+            choice_text("alternative", text)?;
+            None
+        }
         Event::Pick { q, text, .. } => {
             open_question(plan, *q)?;
             choice_text("pick", text)?;
@@ -476,15 +483,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 if let Some(p) = priority {
                     evs.push(Event::Priority { q, p: *p });
                 }
-                // Each line is checked against the board with the lines before it applied.
-                let mut board = b.clone();
-                let mut lines = Vec::new();
-                for ev in evs {
-                    check(&board, &ev)?;
-                    let line = crate::format::render_entry(&stamp, ev.name(), &ev.args());
-                    board.push(&crate::format::parse_line(&line));
-                    lines.push(line);
-                }
+                let lines = checked_lines(b, &stamp, evs)?;
                 Ok((lines, ok(q.to_string(), None)))
             })
         }
@@ -546,7 +545,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             })?;
             Ok(ok(format!("{q} RECALLED"), None))
         }
-        Cmd::Decide { args } => {
+        Cmd::Decide { args, alts } => {
             let (text, lead) = match args.split_last() {
                 Some((t, lead)) => (t, lead),
                 None => return usage("usage: estado decide [QID] [TASK] \"decision\""),
@@ -566,20 +565,39 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 [q, t] => (Some(word_to_q(q)?), Some(task_arg(t)?)),
                 _ => return usage("usage: estado decide [QID] [TASK] \"decision\""),
             };
-            store.transact(|b| {
+            let stamp = crate::clock::stamp(&crate::clock::now());
+            store.transact_many(|b| {
                 let d: DId = b.alloc_d();
-                let ev = Event::Decide {
+                let mut evs = vec![Event::Decide {
                     d,
                     q,
                     task,
                     text: text.clone(),
-                };
-                check(b, &ev)?;
-                Ok((ev, ok(d.to_string(), None)))
+                }];
+                evs.extend(
+                    alts.iter()
+                        .map(|a| Event::DecisionAlt { d, text: a.clone() }),
+                );
+                let lines = checked_lines(b, &stamp, evs)?;
+                Ok((lines, ok(d.to_string(), None)))
             })
         }
         other => usage(format!("estado: {other:?} is not a write verb")),
     }
+}
+
+/// Render `evs` as log lines, each checked against the board with the lines before it
+/// applied, so one write can add an event and the details that refer to it.
+fn checked_lines(b: &Board, stamp: &str, evs: Vec<Event>) -> Result<Vec<String>, CmdError> {
+    let mut board = b.clone();
+    let mut lines = Vec::new();
+    for ev in evs {
+        check(&board, &ev)?;
+        let line = crate::format::render_entry(stamp, ev.name(), &ev.args());
+        board.push(&crate::format::parse_line(&line));
+        lines.push(line);
+    }
+    Ok(lines)
 }
 
 /// Shared shape of the task verbs: validate the event, warn on odd

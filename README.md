@@ -144,7 +144,7 @@ working, yellow stalled, red failed, magenta questions.
 | `j` / `k`, arrows | select the previous or next line in the focused window (scroll the card and timeline) |
 | `PgUp` / `PgDn` | move a window's height (page the card and timeline) |
 | mouse wheel | scroll the window under the pointer |
-| `Enter`, click | on an open question, the default: when the agent is at least 90% sure of its pick, accept it; otherwise ask the question again in the agent's chat (💬 until delivered). On a task, a decision or a recent event: open the task's card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `Enter`, click | on an open question, the default: when the agent is at least 90% sure of its pick, accept it; otherwise ask the question again in the agent's chat (💬 until delivered). On a task: its card (`j`/`k` scroll, `Esc` or `←` goes back). On a decision: its card, what was decided and the alternatives not taken, and why (Enter there opens its task). On a recent event: the card of its decision or task. A click counts when the button is released on the line it went down on, so a drag sends nothing |
 | `→` | details: a question's card (why it is asked, the options, the agent's pick and how sure it is), or the task's card. On a question card: `y` accept the pick, `1`-`9` choose an option, `n` reject the pick, `a` ask again. The agent confirms your reply in chat before it records the answer |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
 | `Esc`, `←` | go back |
@@ -202,7 +202,7 @@ estado ask [9.2] "question" --priority P1 --pick "my choice" --sure 80 [--option
                                           -> Q3 (priority, pick and options are optional)
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
-estado decide [Q3] [9.1] "decision, and why"   -> D2
+estado decide [Q3] [9.1] "decision, and why" [--alt "option: why not"]...   -> D2
 estado committed 9.1 [sha]                default: HEAD
 estado pushed 9.1 [remote/branch]         default: upstream of the current branch
 estado pr 9.1 42
