@@ -123,6 +123,7 @@ mod tests {
             home: None,
             selected: None,
             notice: None,
+            presence: None,
             pending_only: false,
             recent: 0,
         };

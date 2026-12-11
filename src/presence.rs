@@ -23,6 +23,15 @@ impl Presence {
             Presence::Absent => "no agent",
         }
     }
+
+    /// How the viewer says it: `agent listening`, `agent active`, `no agent`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Presence::Listening => "agent listening",
+            Presence::Active => "agent active",
+            Presence::Absent => "no agent",
+        }
+    }
 }
 
 fn active_file(root: &Path) -> std::path::PathBuf {

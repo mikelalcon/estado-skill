@@ -14,7 +14,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -24,8 +24,9 @@ use super::glyphs::{self, ago, fit};
 use super::{card, dcard, plans, qcard, recent, timeline};
 use crate::cli::{Cmd, RecallHow};
 use crate::commands;
-use crate::event::Stall;
+use crate::event::{MsgKind, Stall};
 use crate::ids::{DId, QId, TaskId};
+use crate::presence::Presence;
 use crate::replay::{Board, Plan, Status, Task};
 use crate::store::{CmdError, Store};
 use crate::{clock, git, project, registry, status};
@@ -102,6 +103,8 @@ pub struct ProjectView<'a> {
     pub selected: Option<Target>,
     /// One line shown in place of the footer.
     pub notice: Option<&'a str>,
+    /// Whether an agent is there to read messages (the live plan only).
+    pub presence: Option<Presence>,
     /// Hide done and cancelled tasks (and parents that have nothing pending below them).
     pub pending_only: bool,
     /// How many recent events to list under the tasks; 0 hides the panel.
@@ -625,6 +628,9 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     } else {
         vec![
             format!(
+                "[tab] window  [enter] open  [→] details  [m] message  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
+            ),
+            format!(
                 "[tab] window  [enter] open  [→] details  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
             format!(
@@ -715,16 +721,18 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         title.push_str(" · detail");
     }
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
-    let head = match &v.board.about {
-        Some(about) => {
-            // The description follows the name, dim, and is what gets cut.
-            let mut line = row(&format!("{title} · {about}"), &right, w, HEAD);
+    let mut extra: Vec<&str> = v.presence.map(Presence::label).into_iter().collect();
+    extra.extend(v.board.about.as_deref());
+    let head = match extra.is_empty() {
+        false => {
+            // Presence and the description follow the name, dim, and are what gets cut.
+            let mut line = row(&format!("{title} · {}", extra.join(" · ")), &right, w, HEAD);
             let left = line.spans.remove(0).content.into_owned();
             let parts = styled(left, &[(title.len(), HEAD)], DIM);
             line.spans.splice(0..0, parts.spans);
             line
         }
-        None => row(&title, &right, w, HEAD),
+        true => row(&title, &right, w, HEAD),
     };
     let line_at = |y: u16| Rect::new(area.x, y, area.width, 1);
     f.render_widget(Paragraph::new(head), line_at(area.y));
@@ -747,6 +755,49 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         };
         f.render_widget(Paragraph::new(Line::styled(footer, DIM)), line_at(bottom));
     }
+}
+
+/// The compose box: over the bottom of the project screen, its keys in the footer row.
+fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
+    if area.height < 4 || area.width < 10 {
+        return;
+    }
+    let h = 6.min(area.height - 1);
+    let bottom = area.y + area.height - 1;
+    let r = Rect::new(area.x, bottom - h, area.width, h);
+    let kinds = [MsgKind::Idea, MsgKind::Focus].map(|k| {
+        let label = match k {
+            MsgKind::Idea => "idea: plan it",
+            MsgKind::Focus => "focus: change course",
+        };
+        if k == c.kind {
+            Span::styled(label, Style::new().add_modifier(Modifier::REVERSED))
+        } else {
+            Span::styled(label, DIM)
+        }
+    });
+    let [idea, focus] = kinds;
+    let mut lines = vec![Line::from(vec![idea, Span::raw("   "), focus])];
+    lines.push(Line::raw(format!("{}▏", c.text)));
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .title(Line::styled(" Message to the agent ", HEAD))
+        .title(Line::styled(format!(" {} ", presence.label()), DIM).right_aligned());
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        r,
+    );
+    let keys = "[tab] idea/focus  [enter] send  [Esc] cancel";
+    let foot = Rect::new(area.x, bottom, area.width, 1);
+    f.render_widget(Clear, foot);
+    f.render_widget(
+        Paragraph::new(Line::styled(fit(keys, area.width as usize), DIM)),
+        foot,
+    );
 }
 
 fn log_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
@@ -810,7 +861,21 @@ struct App {
     recent: usize,
     /// The highlighted item of the question card's reply menu.
     menu: usize,
+    /// The message being written to the agent, while the compose box is open.
+    compose: Option<Compose>,
+    /// Whether an agent is there to read what the user sends.
+    presence: Presence,
 }
+
+/// A message to the agent being written in the compose box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compose {
+    pub kind: MsgKind,
+    pub text: String,
+}
+
+/// Said after a reply or message when no agent runs: it waits in the log.
+const NO_AGENT: &str = "no agent is running, the next session reads it";
 
 impl App {
     fn new(start: Start) -> std::io::Result<App> {
@@ -847,6 +912,8 @@ impl App {
             pending_only: false,
             recent: 0,
             menu: 0,
+            compose: None,
+            presence: Presence::Absent,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -869,6 +936,7 @@ impl App {
         self.root = Some(root);
         self.store = Some(store);
         self.refresh_delivery();
+        self.refresh_presence();
         self.go(Screen::Project);
         Ok(())
     }
@@ -970,6 +1038,7 @@ impl App {
         }
         if self.last_delivery.elapsed() >= DELIVERY_EVERY {
             self.refresh_delivery();
+            self.refresh_presence();
             return true;
         }
         false
@@ -1006,6 +1075,14 @@ impl App {
             self.board = b;
         }
         self.refresh_delivery();
+        self.refresh_presence();
+    }
+
+    /// Look again whether an agent is there (on reloads and every `DELIVERY_EVERY`).
+    fn refresh_presence(&mut self) {
+        if let Some(root) = &self.root {
+            self.presence = crate::presence::of(root, std::time::SystemTime::now());
+        }
     }
 
     fn view(&self, plan: usize) -> ProjectView<'_> {
@@ -1023,6 +1100,7 @@ impl App {
             home: registry::home(),
             selected: self.selected,
             notice: self.notice.as_deref(),
+            presence: current.then_some(self.presence),
             pending_only: self.pending_only,
             recent: self.recent,
         }
@@ -1365,10 +1443,77 @@ impl App {
             Err(CmdError::Usage(m)) => m,
             Err(CmdError::Io(m)) => format!("could not write the log: {m}"),
         };
-        self.notice = Some(notice);
-        // Show the new state at once; the board may also have been stale.
         self.reload_board();
+        let waits = self.presence == Presence::Absent && !notice.contains("no longer open");
+        self.notice = Some(if waits {
+            format!("{notice}; {NO_AGENT}")
+        } else {
+            notice
+        });
+        // Show the new state at once; the board may also have been stale.
         self.reconcile_selection();
+    }
+
+    /// Send the compose box's message through the same write path as `estado message`.
+    fn send_message(&mut self) {
+        let Some(c) = self.compose.clone() else {
+            return;
+        };
+        if c.text.trim().is_empty() {
+            return;
+        }
+        let (Some(store), Some(root)) = (&self.store, &self.root) else {
+            return;
+        };
+        let cmd = Cmd::Message {
+            kind: c.kind,
+            text: c.text.trim().to_string(),
+            from: None,
+        };
+        let notice = match commands::run_write(store, &cmd, root) {
+            Ok(out) => {
+                let m = out
+                    .stdout
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                self.compose = None;
+                self.reload_board();
+                if self.presence == Presence::Absent {
+                    format!("{m} saved; {NO_AGENT}")
+                } else {
+                    format!("{m} sent; the agent reads it when it has a chance")
+                }
+            }
+            Err(CmdError::Usage(m)) => m,
+            Err(CmdError::Io(m)) => format!("could not write the log: {m}"),
+        };
+        self.notice = Some(notice);
+    }
+
+    /// Keys while the compose box is open: they all belong to it.
+    fn key_compose(&mut self, k: KeyEvent) -> bool {
+        let Some(c) = self.compose.as_mut() else {
+            return false;
+        };
+        match k.code {
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Esc => self.compose = None,
+            KeyCode::Tab | KeyCode::BackTab => {
+                c.kind = match c.kind {
+                    MsgKind::Idea => MsgKind::Focus,
+                    MsgKind::Focus => MsgKind::Idea,
+                };
+            }
+            KeyCode::Backspace => {
+                c.text.pop();
+            }
+            KeyCode::Enter => self.send_message(),
+            KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::CONTROL) => c.text.push(ch),
+            _ => {}
+        }
+        false
     }
 
     fn mouse(&mut self, m: MouseEvent, area: Rect) {
@@ -1446,7 +1591,12 @@ impl App {
                 clock::now().timestamp(),
                 self.notice.as_deref(),
             ),
-            Screen::Project => render_project(f, area, &self.view(self.last_plan())),
+            Screen::Project => {
+                render_project(f, area, &self.view(self.last_plan()));
+                if let Some(c) = &self.compose {
+                    render_compose(f, area, c, self.presence);
+                }
+            }
             Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
             Screen::Timeline(i) => {
                 if let Some(p) = self.board.plans.get(i) {
@@ -1497,8 +1647,18 @@ impl App {
         }
         self.area = area;
         self.notice = None;
+        if self.compose.is_some() {
+            return self.key_compose(k);
+        }
         if self.screen == Screen::All {
             return self.key_all(k);
+        }
+        if self.screen == Screen::Project && k.code == KeyCode::Char('m') {
+            self.compose = Some(Compose {
+                kind: MsgKind::Idea,
+                text: String::new(),
+            });
+            return false;
         }
         let max = match self.screen {
             Screen::Project | Screen::PastPlan(_) => 0,
@@ -1829,6 +1989,7 @@ pub(crate) mod tests {
             home: None,
             selected: None,
             notice: None,
+            presence: None,
             pending_only: false,
             recent: 0,
         };
@@ -1965,6 +2126,7 @@ pub(crate) mod tests {
             home: None,
             selected: None,
             notice: None,
+            presence: None,
             pending_only: false,
             recent: 0,
         };
@@ -2510,6 +2672,9 @@ pub(crate) mod tests {
     #[test]
     fn click_activates_question_and_ignores_other_lines() {
         let (d, mut app) = app_with(SEL_LOG);
+        // An agent is at work, so the notices say nothing about waiting.
+        crate::presence::touch(d.path());
+        app.refresh_presence();
         let empty = screen_lines(&app)
             .iter()
             .position(|s| s.starts_with('┃') && bare(s).is_empty())
@@ -2687,6 +2852,9 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_open_question_writes_one_recall() {
         let (d, mut app) = app_with(SEL_LOG);
+        // An agent is at work, so the notices say nothing about waiting.
+        crate::presence::touch(d.path());
+        app.refresh_presence();
         press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::Enter);
         assert_eq!(recalled(&d), 1);
@@ -3080,6 +3248,9 @@ pub(crate) mod tests {
     #[test]
     fn enter_takes_a_sure_pick_and_otherwise_asks_again() {
         let (d, mut app) = app_with(&pick_log());
+        // An agent is at work, so the notices say nothing about waiting.
+        crate::presence::touch(d.path());
+        app.refresh_presence();
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.selected, Some(q(2)), "P0 first");
         press(&mut app, KeyCode::Enter);
@@ -3194,6 +3365,147 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(log_text(&d), before);
         assert!(app.notice.as_deref().unwrap().contains("older plan"));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn m_opens_the_compose_box_and_enter_sends() {
+        let (d, mut app) = app_with(SEL_LOG);
+        crate::presence::touch(d.path());
+        app.refresh_presence();
+        press(&mut app, KeyCode::Char('m'));
+        let c = app.compose.as_ref().expect("compose box open");
+        assert_eq!(c.kind, MsgKind::Idea);
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("Message to the agent")),
+            "{l:#?}"
+        );
+        type_text(&mut app, "Add tests");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.compose.as_ref().unwrap().kind, MsgKind::Focus);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.compose.is_none());
+        assert!(log_text(&d).ends_with("MESSAGE M1 focus \"Add tests\"\n"));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("M1 sent; the agent reads it when it has a chance")
+        );
+    }
+
+    #[test]
+    fn esc_cancels_and_blank_text_sends_nothing() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Char('m'));
+        type_text(&mut app, "never mind");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.compose.is_none());
+        press(&mut app, KeyCode::Char('m'));
+        type_text(&mut app, "  ");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.compose.is_some(), "blank text keeps the box open");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.compose.as_ref().unwrap().text, "");
+        assert_eq!(log_text(&d), before);
+    }
+
+    #[test]
+    fn compose_is_only_on_the_live_project_screen() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.compose.is_none());
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.screen, Screen::All);
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.compose.is_none());
+    }
+
+    #[test]
+    fn typing_in_the_box_does_not_trigger_screen_keys() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('m'));
+        for c in ['q', 't', 'h', 'a', 'p', 'j'] {
+            assert!(!press(&mut app, KeyCode::Char(c)), "{c} must not quit");
+        }
+        assert_eq!(app.screen, Screen::Project);
+        assert_eq!(app.compose.as_ref().unwrap().text, "qthapj");
+        assert!(!app.pending_only);
+    }
+
+    #[test]
+    fn title_row_says_whether_an_agent_is_there() {
+        let (d, mut app) = app_with(SEL_LOG);
+        assert!(
+            screen_lines(&app)[0].contains("· no agent"),
+            "{:#?}",
+            screen_lines(&app)
+        );
+        crate::presence::touch(d.path());
+        app.refresh_presence();
+        assert!(
+            screen_lines(&app)[0].contains("· agent active"),
+            "{:#?}",
+            screen_lines(&app)
+        );
+    }
+
+    #[test]
+    fn when_no_agent_runs_the_notice_says_it_waits() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('m'));
+        type_text(&mut app, "Later");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("M1 saved; no agent is running, the next session reads it")
+        );
+    }
+
+    #[test]
+    fn question_replies_say_so_too() {
+        let (_d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .ends_with("; no agent is running, the next session reads it"),
+            "{:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn messages_show_in_recent() {
+        let (d, mut app) = app_with(SEL_LOG);
+        app.recent = 5;
+        press(&mut app, KeyCode::Char('m'));
+        type_text(&mut app, "Add tests");
+        press(&mut app, KeyCode::Enter);
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("you sent an idea: Add tests")),
+            "{l:#?}"
+        );
+        append(&d, &format!("{T}9+00:00 MESSAGE_DELIVERED M1\n"));
+        app.poll_log();
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("M1 reached the agent")),
+            "{l:#?}"
+        );
     }
 
     #[test]

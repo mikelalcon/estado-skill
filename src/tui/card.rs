@@ -315,6 +315,13 @@ pub(crate) fn phrase(e: &Event) -> Option<String> {
         Decide { d, text, .. } => format!("decided {d}: {text}"),
         Described { .. } => "described".into(),
         Context { .. } => "context added".into(),
+        Message {
+            kind: crate::event::MsgKind::Idea,
+            text,
+            ..
+        } => format!("you sent an idea: {text}"),
+        Message { text, .. } => format!("you asked to focus: {text}"),
+        MessageDelivered { m } => format!("{m} reached the agent"),
         DetailOn { .. } => "detail mode on".into(),
         DetailOff { .. } => "detail mode off".into(),
         About { text } => format!("project description: {text}"),

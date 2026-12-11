@@ -32,6 +32,8 @@ pub struct ProjectSummary {
     pub missing: bool,
     /// The project's one-line description, if an agent wrote one.
     pub about: Option<String>,
+    /// Whether an agent is there to read replies and messages (none when missing).
+    pub presence: Option<crate::presence::Presence>,
 }
 
 /// `missing` when `.estado/log` can't be read.
@@ -47,6 +49,7 @@ pub fn summarize(root: &Path) -> ProjectSummary {
         last: None,
         missing: true,
         about: None,
+        presence: None,
     };
     let path = root.join(crate::project::DIR).join("log");
     let Ok(bytes) = std::fs::read(path) else {
@@ -66,6 +69,7 @@ pub fn summarize(root: &Path) -> ProjectSummary {
     }
     s.last = board.last_at;
     s.about = board.about.clone();
+    s.presence = Some(crate::presence::of(root, std::time::SystemTime::now()));
     s
 }
 
@@ -116,6 +120,9 @@ fn row_text(r: &ProjectSummary, q_w: usize, name_w: usize, now: jiff::Timestamp)
     }
     if let Some(t) = r.last {
         s.push_str(&format!("  {}", ago(t, now)));
+    }
+    if let Some(p) = r.presence {
+        s.push_str(&format!("  {}", p.label()));
     }
     s
 }
@@ -326,6 +333,28 @@ pub(crate) mod tests {
         assert!(l[1].starts_with("p4 ") && l[2] == "  about p4", "{l:#?}");
         assert!(l[3].starts_with("p5 "), "{l:#?}");
         assert_eq!(l[4], "  about p5", "{l:#?}");
+    }
+
+    #[test]
+    fn rows_say_whether_an_agent_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let b = project(d.path(), "B", Some(B));
+        let c = project(d.path(), "C", Some(C));
+        crate::presence::touch(&c);
+        let rows = vec![summarize(&b), summarize(&c)];
+        assert_eq!(rows[0].presence, Some(crate::presence::Presence::Absent));
+        let now: jiff::Timestamp = "2026-12-10T15:30:00Z".parse().unwrap();
+        let mut t = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        t.draw(|f| render_all(f, f.area(), &rows, 0, now)).unwrap();
+        let l = super::super::project::tests::lines(t.backend().buffer());
+        assert!(
+            l[1].starts_with("B ") && l[1].ends_with("no agent"),
+            "{l:#?}"
+        );
+        assert!(
+            l[2].starts_with("C ") && l[2].ends_with("agent active"),
+            "{l:#?}"
+        );
     }
 
     #[test]
