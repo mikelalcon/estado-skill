@@ -450,11 +450,10 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 None,
             ))
         }
-        Cmd::Message { kind, text, from } => store.transact(|b| {
+        Cmd::Message { text, from } => store.transact(|b| {
             let m = b.alloc_m();
             let ev = Event::Message {
                 m,
-                kind: *kind,
                 text: text.clone(),
                 from: from.clone(),
             };

@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::ZonedDateTime;
 
-use crate::event::{Event, MsgKind, ReplyKind};
+use crate::event::{Event, ReplyKind};
 use crate::format::render_entry;
 use crate::store::{CmdError, Store};
 
@@ -79,14 +79,10 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
             .as_ref()
             .map_or(String::new(), |f| format!(" (from {f})"));
         let text = &m.text;
-        out.push(match m.kind {
-            MsgKind::Focus => format!(
-                "The user asks you to focus on: \"{text}\"{from}. Like a message in your chat: finish what you are doing right now, then change course; say in one line what you will do."
-            ),
-            MsgKind::Idea => format!(
-                "The user sent an idea from the estado viewer: \"{text}\"{from}. Like a message in your chat: finish what you are doing right now, then plan it: add tasks and subtasks with estado add, ask what you need (with --priority, --pick and --sure), then carry on with your current work unless the idea says otherwise."
-            ),
-        });
+        out.push(format!(
+            "The user sent you a message from the estado viewer: \"{text}\"{from}. Read it like a message in your chat: finish what you are doing right now, then act on it (it may correct you, refocus you, ask something or suggest work to plan), and answer with estado reply {} \"...\" in a sentence or two.",
+            m.m
+        ));
     }
     (lines, out)
 }

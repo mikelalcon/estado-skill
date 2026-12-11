@@ -141,10 +141,8 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
-    /// Send the agent a message: focus (change course) or idea (plan it); it reads it
-    /// when it has a chance, or in its next session
+    /// Send the agent a message; it reads it when it has a chance, or in its next session
     Message {
-        kind: crate::event::MsgKind,
         /// Text starting with `-` goes after `--`
         text: String,
         /// The client it comes from (a single word)

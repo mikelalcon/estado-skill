@@ -195,12 +195,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
             .from
             .as_ref()
             .map_or(String::new(), |f| format!(" from {f}"));
-        format!(
-            "MESSAGE {} {} {}{from} WAITING",
-            m.m,
-            m.kind.word(),
-            quote(&m.text)
-        )
+        format!("MESSAGE {} {}{from} WAITING", m.m, quote(&m.text))
     }));
 
     let tasks = plan.visible_tasks();

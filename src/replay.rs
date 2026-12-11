@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::event::{Event, MsgKind, Stall};
+use crate::event::{Event, Stall};
 use crate::format::{LogLine, render_entry};
 use crate::ids::{DId, MId, QId, TaskId};
 
@@ -114,7 +114,6 @@ pub struct Plan {
 #[derive(Clone, Debug)]
 pub struct Message {
     pub m: MId,
-    pub kind: MsgKind,
     pub text: String,
     pub from: Option<String>,
     pub at: Ts,
@@ -599,16 +598,10 @@ impl Board {
             Some(Event::DetailOn { .. }) => self.detail = true,
             Some(Event::DetailOff { .. }) => self.detail = false,
             Some(Event::About { text }) => self.about = Some(text),
-            Some(Event::Message {
-                m,
-                kind,
-                text,
-                from,
-            }) => {
+            Some(Event::Message { m, text, from }) => {
                 self.max_m = self.max_m.max(m.0);
                 self.messages.entry(m).or_insert(Message {
                     m,
-                    kind,
                     text,
                     from,
                     at: entry.at,

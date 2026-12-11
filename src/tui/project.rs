@@ -24,7 +24,7 @@ use super::glyphs::{self, ago, fit};
 use super::{card, dcard, plans, qcard, recent, timeline};
 use crate::cli::{Cmd, RecallHow};
 use crate::commands;
-use crate::event::{MsgKind, Stall};
+use crate::event::Stall;
 use crate::ids::{DId, QId, TaskId};
 use crate::presence::Presence;
 use crate::replay::{Board, Plan, Status, Task};
@@ -765,20 +765,13 @@ fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
     let h = 6.min(area.height - 1);
     let bottom = area.y + area.height - 1;
     let r = Rect::new(area.x, bottom - h, area.width, h);
-    let kinds = [MsgKind::Idea, MsgKind::Focus].map(|k| {
-        let label = match k {
-            MsgKind::Idea => "idea: plan it",
-            MsgKind::Focus => "focus: change course",
-        };
-        if k == c.kind {
-            Span::styled(label, Style::new().add_modifier(Modifier::REVERSED))
-        } else {
-            Span::styled(label, DIM)
-        }
-    });
-    let [idea, focus] = kinds;
-    let mut lines = vec![Line::from(vec![idea, Span::raw("   "), focus])];
-    lines.push(Line::raw(format!("{}▏", c.text)));
+    let lines = vec![
+        Line::styled(
+            "Anything: a correction, a new focus, a question, an idea.",
+            DIM,
+        ),
+        Line::raw(format!("{}▏", c.text)),
+    ];
     let block = Block::bordered()
         .border_type(BorderType::Thick)
         .padding(ratatui::widgets::Padding::horizontal(1))
@@ -791,7 +784,7 @@ fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
             .block(block),
         r,
     );
-    let keys = "[tab] idea/focus  [enter] send  [Esc] cancel";
+    let keys = "[enter] send  [Esc] cancel";
     let foot = Rect::new(area.x, bottom, area.width, 1);
     f.render_widget(Clear, foot);
     f.render_widget(
@@ -870,7 +863,6 @@ struct App {
 /// A message to the agent being written in the compose box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compose {
-    pub kind: MsgKind,
     pub text: String,
 }
 
@@ -1466,7 +1458,6 @@ impl App {
             return;
         };
         let cmd = Cmd::Message {
-            kind: c.kind,
             text: c.text.trim().to_string(),
             from: None,
         };
@@ -1500,12 +1491,6 @@ impl App {
         match k.code {
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Esc => self.compose = None,
-            KeyCode::Tab | KeyCode::BackTab => {
-                c.kind = match c.kind {
-                    MsgKind::Idea => MsgKind::Focus,
-                    MsgKind::Focus => MsgKind::Idea,
-                };
-            }
             KeyCode::Backspace => {
                 c.text.pop();
             }
@@ -1655,7 +1640,6 @@ impl App {
         }
         if self.screen == Screen::Project && k.code == KeyCode::Char('m') {
             self.compose = Some(Compose {
-                kind: MsgKind::Idea,
                 text: String::new(),
             });
             return false;
@@ -3379,19 +3363,16 @@ pub(crate) mod tests {
         crate::presence::touch(d.path());
         app.refresh_presence();
         press(&mut app, KeyCode::Char('m'));
-        let c = app.compose.as_ref().expect("compose box open");
-        assert_eq!(c.kind, MsgKind::Idea);
+        assert!(app.compose.is_some(), "compose box open");
         let l = screen_lines(&app);
         assert!(
             l.iter().any(|s| s.contains("Message to the agent")),
             "{l:#?}"
         );
         type_text(&mut app, "Add tests");
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.compose.as_ref().unwrap().kind, MsgKind::Focus);
         press(&mut app, KeyCode::Enter);
         assert!(app.compose.is_none());
-        assert!(log_text(&d).ends_with("MESSAGE M1 focus \"Add tests\"\n"));
+        assert!(log_text(&d).ends_with("MESSAGE M1 \"Add tests\"\n"));
         assert_eq!(
             app.notice.as_deref(),
             Some("M1 sent; the agent reads it when it has a chance")
@@ -3495,10 +3476,7 @@ pub(crate) mod tests {
         type_text(&mut app, "Add tests");
         press(&mut app, KeyCode::Enter);
         let l = screen_lines(&app);
-        assert!(
-            l.iter().any(|s| s.contains("you sent an idea: Add tests")),
-            "{l:#?}"
-        );
+        assert!(l.iter().any(|s| s.contains("you: Add tests")), "{l:#?}");
         append(&d, &format!("{T}9+00:00 MESSAGE_DELIVERED M1\n"));
         app.poll_log();
         let l = screen_lines(&app);
