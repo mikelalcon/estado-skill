@@ -13,7 +13,8 @@ the agent reads the same log and picks up where it left off.
 
 ## What it looks like
 
-The project screen: open questions are pinned on top, and the tasks are below.
+The project screen: open questions are pinned on top, the tasks are below, and the latest
+events are at the bottom.
 
 ```
 estado · voxel                                    ▓▓▓▓░░░ 3/7
@@ -27,6 +28,10 @@ TASKS
      ⬜ 9.3 Autosave timer
   ⬜ 10  Server split
 DECISIONS  D2 zstd: 2x faster load (Q3)
+RECENT
+ 3m ago  9  asked Q5: Keep old saves?
+ 5h ago  9.1  done: format reads back
+ 2d ago  8  pushed to origin/main
 ▶ resume: claude --resume 8d3c41…
 ```
 
@@ -115,6 +120,12 @@ viewer marks those lines as reconstructed.
 
 `estado` opens the viewer for the current project. `estado all` opens the list of all
 registered projects.
+
+The RECENT panel at the bottom lists the latest events of the current plan, newest first,
+with how long ago each happened. It shows 10 by default, never takes more than a third
+of the window, and always leaves room for a few tasks: `estado --recent 5` shows 5, `estado --recent 0` hides it (it also works as
+`estado --recent 5 all`). The timeline (`t`) colors each event by kind: green done, cyan
+working, yellow stalled, red failed, magenta questions.
 
 | Key | Action |
 | --- | --- |

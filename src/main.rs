@@ -46,7 +46,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target, *detail);
         }
-        Some(Cmd::All) => return all(),
+        Some(Cmd::All) => return all(cli.recent),
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
         Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
         None => return viewer(cli, &cwd),
@@ -136,17 +136,17 @@ fn viewer(cli: &Cli, cwd: &Path) -> Result<(), CmdError> {
         Some(r) => Start::Project(r),
         None => Start::All,
     };
-    tui::project::run(start).map_err(|e| CmdError::Io(format!("viewer: {e}")))
+    tui::project::run(start, cli.recent).map_err(|e| CmdError::Io(format!("viewer: {e}")))
 }
 
 /// `estado all`: the all projects screen. Needs a terminal.
-fn all() -> Result<(), CmdError> {
+fn all(recent: usize) -> Result<(), CmdError> {
     if !std::io::stdout().is_terminal() {
         return Err(CmdError::Usage(
             "estado all needs a terminal (try `estado status` inside a project)".into(),
         ));
     }
-    tui::project::run(Start::All).map_err(|e| CmdError::Io(format!("viewer: {e}")))
+    tui::project::run(Start::All, recent).map_err(|e| CmdError::Io(format!("viewer: {e}")))
 }
 
 fn init(target: &Path, detail: bool) -> Result<(), CmdError> {

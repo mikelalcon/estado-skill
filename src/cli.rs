@@ -14,6 +14,9 @@ pub struct Cli {
     /// Project folder (any folder inside the project works)
     #[arg(short = 'C', global = true, value_name = "PATH")]
     pub project: Option<PathBuf>,
+    /// How many recent events the viewer lists under the tasks (0 hides them)
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    pub recent: usize,
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
 }

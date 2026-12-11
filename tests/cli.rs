@@ -867,3 +867,21 @@ fn waiter_exits_when_its_parent_wrapper_dies() {
 fn waiter_exits_when_the_agent_above_the_wrapper_dies() {
     orphan_case(true);
 }
+
+#[test]
+fn recent_flag_takes_a_count() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "a"]);
+    // Off a terminal the viewer prints the status; the flag is accepted either way.
+    for n in ["0", "3"] {
+        estado(&root, &home)
+            .args(["--recent", n])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("1 \"a\""));
+    }
+    estado(&root, &home)
+        .args(["--recent", "lots"])
+        .assert()
+        .code(2);
+}

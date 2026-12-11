@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::all::{self, ProjectSummary};
 use super::glyphs::{self, ago, fit};
-use super::{card, plans, timeline};
+use super::{card, plans, recent, timeline};
 use crate::cli::Cmd;
 use crate::commands;
 use crate::event::Stall;
@@ -91,6 +91,8 @@ pub struct ProjectView<'a> {
     pub notice: Option<&'a str>,
     /// Hide done and cancelled tasks (and parents that have nothing pending below them).
     pub pending_only: bool,
+    /// How many recent events to list under the tasks; 0 hides the panel.
+    pub recent: usize,
 }
 
 /// Delivery markers per visible task. A false answer from git is not remembered across
@@ -353,19 +355,47 @@ struct Parts {
     rows: Vec<Rect>,
     questions: Vec<BodyLine>,
     body: Vec<BodyLine>,
+    recent: Vec<Line<'static>>,
     resume: Option<Line<'static>>,
     /// The body scroll, clamped.
     scroll: u16,
+}
+
+/// Rows the task list keeps before the recent panel may take any: its header and two tasks.
+const MIN_BODY: usize = 3;
+
+/// The recent events panel (header first) for the live plan: at most a third of the
+/// screen and never the task list's last `MIN_BODY` rows (`used` rows are taken by the
+/// title, questions, resume line and footer); nothing when no event fits.
+fn recent_lines(v: &ProjectView, area: Rect, used: usize) -> Vec<Line<'static>> {
+    let free = (area.height as usize).saturating_sub(used + MIN_BODY);
+    let room = (area.height as usize / 3).min(free);
+    if v.recent == 0 || is_past(v) || room < 2 {
+        return Vec::new();
+    }
+    let Some(plan) = v.board.plans.get(v.plan) else {
+        return Vec::new();
+    };
+    let events = recent::lines(plan, v.now, v.recent.min(room - 1), area.width as usize);
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Line::styled(fit("RECENT", area.width as usize), HEAD)];
+    out.extend(events);
+    out
 }
 
 fn parts(v: &ProjectView, area: Rect) -> Parts {
     let w = area.width as usize;
     let resume = resume_line(v, w);
     let questions = question_lines(v, w, area.height as usize / 2);
+    let used = 1 + questions.len() + usize::from(resume.is_some()) + 1;
+    let recent = recent_lines(v, area, used);
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(questions.len() as u16),
         Constraint::Min(0),
+        Constraint::Length(recent.len() as u16),
         Constraint::Length(u16::from(resume.is_some())),
         Constraint::Length(1),
     ])
@@ -377,6 +407,7 @@ fn parts(v: &ProjectView, area: Rect) -> Parts {
         rows,
         questions,
         body,
+        recent,
         resume,
         scroll,
     }
@@ -471,6 +502,7 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         rows,
         questions,
         body,
+        recent,
         resume,
         scroll,
     } = parts(v, area);
@@ -509,14 +541,15 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         rows[2],
     );
 
+    f.render_widget(Paragraph::new(recent), rows[3]);
     if let Some(r) = resume {
-        f.render_widget(Paragraph::new(r), rows[3]);
+        f.render_widget(Paragraph::new(r), rows[4]);
     }
     let footer = match v.notice {
         Some(n) => fit(n, w),
         None => footer_text(is_past(v), v.pending_only, w),
     };
-    f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[4]);
+    f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[5]);
 }
 
 fn log_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
@@ -560,6 +593,8 @@ struct App {
     pressed: Option<Target>,
     /// Show only pending and failed tasks. Lives as long as the viewer, not saved.
     pending_only: bool,
+    /// How many recent events the project screen lists; see `ProjectView::recent`.
+    recent: usize,
 }
 
 impl App {
@@ -593,6 +628,7 @@ impl App {
             notice: None,
             card_from: None,
             pending_only: false,
+            recent: 0,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -751,6 +787,7 @@ impl App {
             selected: self.selected,
             notice: self.notice.as_deref(),
             pending_only: self.pending_only,
+            recent: self.recent,
         }
     }
 
@@ -1158,8 +1195,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
 }
 
 /// Open the viewer. The terminal is restored on every exit path, panics included.
-pub fn run(start: Start) -> std::io::Result<()> {
+pub fn run(start: Start, recent: usize) -> std::io::Result<()> {
     let mut app = App::new(start)?;
+    app.recent = recent;
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; mouse capture is ours to release too.
     let previous = std::panic::take_hook();
@@ -1229,6 +1267,7 @@ pub(crate) mod tests {
             selected: None,
             notice: None,
             pending_only: false,
+            recent: 0,
         };
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
@@ -1358,6 +1397,7 @@ pub(crate) mod tests {
             selected: None,
             notice: None,
             pending_only: false,
+            recent: 0,
         };
         let max = max_scroll(&v, Rect::new(0, 0, 60, 14));
         assert!(max > 0);
@@ -2058,6 +2098,100 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::PastPlan(0));
         assert_eq!(app.selected, Some(task(1)));
+    }
+
+    #[test]
+    fn recent_panel_shows_latest_events_above_the_footer() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let l = screen_lines(&app);
+        assert!(!l.iter().any(|s| s.starts_with("RECENT")), "{l:#?}");
+        app.recent = 3;
+        let l = screen_lines(&app);
+        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
+        assert_eq!(h, l.len() - 5, "header, 3 events, footer: {l:#?}");
+        assert!(l[h + 1].contains("2  decided D1: chose beta"), "{l:#?}");
+        assert!(l[h + 2].contains("2  asked Q2: Drop it?"), "{l:#?}");
+        assert!(l[h + 3].contains("1  asked Q1: Keep it?"), "{l:#?}");
+        assert!(l[h + 1].contains(" ago "), "{l:#?}");
+        assert!(l.last().unwrap().contains("[q] quit"), "{l:#?}");
+        // The panel is not clickable.
+        let before = log_text(&d);
+        let sel = app.selected;
+        click(&mut app, 12, h as u16 + 2);
+        assert_eq!((app.screen, app.selected), (Screen::Project, sel));
+        assert_eq!(log_text(&d), before);
+    }
+
+    #[test]
+    fn recent_panel_is_only_on_the_live_plan() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        app.recent = 10;
+        let l = screen_lines(&app);
+        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
+        assert!(l[h + 1].contains("2  created"), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains("oldtask")), "{l:#?}");
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::PastPlan(0));
+        let l = screen_lines(&app);
+        assert!(!l.iter().any(|s| s == "RECENT"), "{l:#?}");
+    }
+
+    #[test]
+    fn recent_panel_takes_at_most_a_third_of_the_screen() {
+        let mut log = String::from("# estado log v1\n");
+        for i in 1..=14 {
+            log.push_str(&format!(
+                "2026-01-01T10:00:{i:02}+00:00 NEW_TASK {i} \"task{i}\"\n"
+            ));
+        }
+        let (_d, mut app) = app_with(&log);
+        app.recent = 10;
+        let l = screen_lines(&app);
+        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
+        // 20 rows: a third is 6, the header and 5 events.
+        assert_eq!(l.len() - 1 - h, 6, "{l:#?}");
+        assert!(l[h + 1].contains("14  created"), "{l:#?}");
+        assert!(l[h + 5].contains("10  created"), "{l:#?}");
+        // The task list keeps the rest and still scrolls to its last task.
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let l = screen_lines(&app);
+        let last = l
+            .iter()
+            .position(|s| s.contains("task14"))
+            .expect("task14 in view");
+        assert!(last < h, "{l:#?}");
+    }
+
+    #[test]
+    fn recent_panel_leaves_the_task_list_room_under_many_questions() {
+        let mut log = String::from("# estado log v1\n");
+        for i in 1..=14 {
+            log.push_str(&format!(
+                "2026-01-01T10:00:{i:02}+00:00 NEW_TASK {i} \"task{i}\"\n"
+            ));
+        }
+        for i in 1..=12 {
+            log.push_str(&format!(
+                "2026-01-01T10:01:{i:02}+00:00 OPEN_QUESTION Q{i} 1 \"question {i}?\"\n"
+            ));
+        }
+        let (_d, mut app) = app_with(&log);
+        app.recent = 10;
+        let l = screen_lines(&app);
+        let tasks = l
+            .iter()
+            .position(|s| s.starts_with("TASKS"))
+            .expect("TASKS");
+        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
+        // 20 rows: title, 10 question rows, then the task list keeps 3 rows (its header
+        // and two tasks) and the panel gets the 5 rows before the footer.
+        assert_eq!(h - tasks, 3, "{l:#?}");
+        assert!(l[tasks + 1].contains("task1"), "{l:#?}");
+        assert_eq!(l.len() - 1 - h, 5, "{l:#?}");
     }
 
     #[test]

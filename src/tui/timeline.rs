@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
+use super::colors::{event_color, styled};
 use super::glyphs::fit;
 use crate::replay::{Plan, TimelineItem};
 use crate::status::describe;
@@ -27,7 +28,20 @@ fn item_line(it: &TimelineItem, tz: &TimeZone, width: usize) -> Line<'static> {
         let text = format!("{}  {desc} (reconstructed)", z.strftime("%m-%d %H:%M"));
         Line::styled(fit(&text, width), DIM)
     } else {
-        Line::raw(fit(&format!("{}  {desc}", z.strftime("%H:%M")), width))
+        let time = z.strftime("%H:%M").to_string();
+        let name = Style::new().fg(event_color(ev).unwrap_or(Color::Reset));
+        let text = fit(&format!("{time}  {desc}"), width);
+        // `describe` starts with the event name.
+        let name_len = if desc.starts_with(ev.name()) {
+            ev.name().len()
+        } else {
+            0
+        };
+        styled(
+            text,
+            &[(time.len() + 2, DIM), (name_len, name)],
+            Style::new(),
+        )
     }
 }
 
@@ -113,12 +127,60 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn draw(log: &str) -> Vec<String> {
+    fn draw_buf(log: &str) -> Buffer {
         let board = replay(&parse_all(log));
         let mut t = Terminal::new(TestBackend::new(80, 12)).unwrap();
         t.draw(|f| render_timeline_in(f, f.area(), board.current(), 0, &TimeZone::UTC))
             .unwrap();
-        lines_of(t.backend().buffer())
+        t.backend().buffer().clone()
+    }
+
+    fn draw(log: &str) -> Vec<String> {
+        lines_of(&draw_buf(log))
+    }
+
+    /// The foreground color of the first cell of `needle` on the line that contains it.
+    pub(crate) fn fg_at(buf: &Buffer, needle: &str) -> Color {
+        let l = lines_of(buf);
+        let y = l
+            .iter()
+            .position(|s| s.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in {l:#?}"));
+        let x = l[y][..l[y].find(needle).unwrap()].width();
+        buf[(x as u16, y as u16)].fg
+    }
+
+    #[test]
+    fn timeline_colors_event_names_by_kind() {
+        let log = "# estado log v1\n\
+2026-12-10T15:00:00+00:00 NEW_TASK 1 \"a\"\n\
+2026-12-10T15:01:00+00:00 TASK_STARTED 1\n\
+2026-12-10T15:02:00+00:00 TASK_STALLED 1 \"stuck\"\n\
+2026-12-10T15:03:00+00:00 OPEN_QUESTION Q1 1 \"why?\"\n\
+2026-12-10T15:04:00+00:00 DECISION D1 1 \"pick a\"\n\
+2026-12-10T15:05:00+00:00 TASK_DONE 1 \"ok\"\n\
+2026-12-10T15:06:00+00:00 TASK_COMMITTED 1 abc1234\n\
+2026-12-10T15:07:00+00:00 NEW_TASK 2 \"b\"\n\
+2026-12-10T15:08:00+00:00 TASK_FAILED 2 \"broke\"\n";
+        let b = draw_buf(log);
+        assert_eq!(fg_at(&b, "15:05"), Color::DarkGray, "time is dim");
+        assert_eq!(fg_at(&b, "TASK_DONE"), Color::Green);
+        assert_eq!(fg_at(&b, "TASK_FAILED"), Color::Red);
+        assert_eq!(fg_at(&b, "TASK_STALLED"), Color::Yellow);
+        assert_eq!(fg_at(&b, "TASK_START"), Color::Cyan);
+        assert_eq!(fg_at(&b, "OPEN_QUESTION"), Color::Magenta);
+        assert_eq!(fg_at(&b, "DECISION"), Color::LightMagenta);
+        assert_eq!(fg_at(&b, "TASK_COMMITTED"), Color::LightBlue);
+        assert_eq!(
+            fg_at(&b, "NEW_TASK 2"),
+            Color::Reset,
+            "new task keeps the default"
+        );
+        assert_eq!(
+            fg_at(&b, "\"ok\""),
+            Color::Reset,
+            "arguments keep the default"
+        );
     }
 
     fn find<'a>(l: &'a [String], needle: &str) -> &'a String {

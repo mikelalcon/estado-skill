@@ -29,7 +29,7 @@ fn status_name(s: Status) -> &'static str {
 }
 
 /// The task an event is about directly.
-fn event_task(ev: &Event) -> Option<TaskId> {
+pub(crate) fn event_task(ev: &Event) -> Option<TaskId> {
     use Event::*;
     match ev {
         NewTask { id, .. }
@@ -277,7 +277,7 @@ fn opt(prefix: &str, s: &Option<String>) -> String {
 }
 
 /// One history entry in plain words, never an event name.
-fn phrase(e: &Event) -> Option<String> {
+pub(crate) fn phrase(e: &Event) -> Option<String> {
     use Event::*;
     Some(match e {
         NewTask { .. } => "created".into(),
@@ -311,6 +311,8 @@ fn phrase(e: &Event) -> Option<String> {
         Decide { d, text, .. } => format!("decided {d}: {text}"),
         Described { .. } => "described".into(),
         Context { .. } => "context added".into(),
+        DetailOn { .. } => "detail mode on".into(),
+        DetailOff { .. } => "detail mode off".into(),
         _ => return None,
     })
 }
