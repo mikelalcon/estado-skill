@@ -3508,6 +3508,13 @@ pub(crate) mod tests {
             l.iter().any(|s| s.contains("M1 reached the agent")),
             "{l:#?}"
         );
+        append(&d, &format!("{T}9+00:00 MESSAGE_REPLY M1 \"On it\"\n"));
+        app.poll_log();
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("agent replied to M1: On it")),
+            "{l:#?}"
+        );
     }
 
     #[test]
