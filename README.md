@@ -119,9 +119,9 @@ registered projects.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task: open its card (`j`/`k` scroll, `Esc` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task: open its card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
-| `Esc` | go back |
+| `Esc`, `←` | go back |
 | `t` | timeline |
 | `p` | past plans |
 | `a` | all projects |

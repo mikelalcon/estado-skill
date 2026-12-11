@@ -678,7 +678,7 @@ pub fn lines_with(
     out
 }
 
-const FOOTER: &str = "[j/k] scroll  [Esc] back  [q] quit";
+const FOOTER: &str = "[j/k] scroll  [Esc/←] back  [q] quit";
 
 /// The box and the footer row under it.
 fn split(area: Rect) -> (Rect, Rect) {

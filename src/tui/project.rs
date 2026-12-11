@@ -1011,7 +1011,8 @@ impl App {
         match k.code {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
-            KeyCode::Esc => match self.screen {
+            // Left arrow is a second Back key.
+            KeyCode::Esc | KeyCode::Left => match self.screen {
                 Screen::Card(_) => self.close_card(),
                 Screen::Project if self.from_all => self.enter_all(),
                 Screen::Project | Screen::All => {}
@@ -2029,7 +2030,7 @@ pub(crate) mod tests {
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
         let l = screen_lines(&app);
         assert!(l[0].starts_with("┌ 1 alpha"), "{l:#?}");
-        assert!(l.last().unwrap().contains("[Esc] back"), "{l:#?}");
+        assert!(l.last().unwrap().contains("[Esc/←] back"), "{l:#?}");
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::Project);
@@ -2057,6 +2058,28 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::PastPlan(0));
         assert_eq!(app.selected, Some(task(1)));
+    }
+
+    #[test]
+    fn left_arrow_goes_back_like_esc() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        assert!(screen_lines(&app).last().unwrap().contains("[Esc/←] back"));
+        assert!(!press(&mut app, KeyCode::Left));
+        assert_eq!(app.screen, Screen::PastPlan(0), "card back to its list");
+        assert_eq!(app.selected, Some(task(1)));
+        assert!(!press(&mut app, KeyCode::Left));
+        assert_eq!(app.screen, Screen::Plans);
+        assert!(!press(&mut app, KeyCode::Left));
+        assert_eq!(app.screen, Screen::Project);
+        assert!(!press(&mut app, KeyCode::Left), "top screen does nothing");
+        assert_eq!(app.screen, Screen::Project);
     }
 
     #[test]
