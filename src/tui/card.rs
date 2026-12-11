@@ -45,7 +45,9 @@ fn event_task(ev: &Event) -> Option<TaskId> {
         | Committed { id, .. }
         | NoCommit { id, .. }
         | Pushed { id, .. }
-        | Pr { id, .. } => Some(*id),
+        | Pr { id, .. }
+        | Described { id, .. }
+        | Context { id, .. } => Some(*id),
         Ask { task, .. } | Decide { task, .. } => *task,
         _ => None,
     }
@@ -150,6 +152,19 @@ fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
             fit(&format!("{lead}{r}"), width)
         })
         .collect()
+}
+
+/// Wrap multi-line text: each line gets its own rows; a blank line is one empty row.
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            rows.push(String::new());
+        } else {
+            rows.extend(wrap("", line, width));
+        }
+    }
+    rows
 }
 
 fn state_color(s: Status) -> Color {
@@ -294,6 +309,8 @@ fn phrase(e: &Event) -> Option<String> {
         Recalled { q } => format!("{q} recalled from the viewer"),
         Delivered { q } => format!("{q} shown to the agent"),
         Decide { d, text, .. } => format!("decided {d}: {text}"),
+        Described { .. } => "described".into(),
+        Context { .. } => "context added".into(),
         _ => return None,
     })
 }
@@ -508,6 +525,21 @@ pub fn lines_with(
         sec.push(Line::styled(l, DIM));
     }
     sections.push(sec);
+
+    // Description and context (detail mode).
+    if let Some(d) = &task.description {
+        let mut sec = heading("Description", width);
+        sec.extend(wrap_lines(d, width).into_iter().map(Line::raw));
+        sections.push(sec);
+    }
+    if !task.context.is_empty() {
+        let mut sec = heading("Context", width);
+        for (at, text) in task.context.iter().rev() {
+            sec.push(Line::styled(fit(&when(*at, &now), width), DIM));
+            sec.extend(wrap_lines(text, width).into_iter().map(Line::raw));
+        }
+        sections.push(sec);
+    }
 
     // Progress, oldest first.
     let mut sec: Vec<Line<'static>> = Vec::new();
@@ -1075,6 +1107,52 @@ mod tests {
             let l = text(&p, "1", w).join("");
             assert!(!l.contains('…'), "w={w}");
         }
+    }
+
+    #[test]
+    fn card_shows_description_and_context_newest_first_without_cuts() {
+        let log = "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"A\"\n\
+2026-12-10T10:01:00+00:00 TASK_DESCRIBED 1 \"first line is quite long indeed\\n\\nthird after blank\"\n\
+2026-12-10T10:02:00+00:00 TASK_CONTEXT 1 \"older note\"\n\
+2026-12-10T10:03:00+00:00 TASK_CONTEXT 1 \"newer note\\nsecond row\"\n";
+        let p = plan_of(log);
+        for w in [0, 1, 2, 7, 12, 30, 80] {
+            let rows = text(&p, "1", w);
+            for l in &rows {
+                assert!(l.width() <= w, "w={w}: {l:?}");
+                assert!(w < 5 || !l.contains('…'), "w={w}: {l:?}");
+            }
+        }
+        let rows = text(&p, "1", 80);
+        let all = rows.join("\n");
+        let d = all.find("Description").expect(&all);
+        let c = all.find("Context").expect(&all);
+        assert!(d < c);
+        assert!(all.contains("first line is quite long indeed"));
+        let a = rows.iter().position(|l| l.contains("first line")).unwrap();
+        assert_eq!(rows[a + 1].trim(), "", "{all}");
+        assert!(rows[a + 2].contains("third after blank"));
+        assert!(all.find("newer note").unwrap() < all.find("older note").unwrap());
+        assert!(all.contains("second row"));
+        assert!(all.contains("described") && all.contains("context added"));
+        // No wrapped-away words at a narrow width.
+        let n = text(&p, "1", 12).join(" ");
+        assert!(n.contains("indeed") && n.contains("third"), "{n}");
+    }
+
+    #[test]
+    fn card_without_detail_has_no_description_or_context() {
+        let rows = text(&plan(), "9.2", 60).join("\n");
+        assert!(!rows.contains("Description") && !rows.contains("Context"));
+    }
+
+    #[test]
+    fn reconstructed_description_keeps_the_marker() {
+        let log = "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"A\"\n\
+2026-12-10T10:01:00+00:00 BACKFILL_START \"import\"\n\
+2026-12-10T10:01:00+00:00 TASK_DESCRIBED 1 \"x\"\n";
+        let all = text(&plan_of(log), "1", 80).join("\n");
+        assert!(all.contains("described (reconstructed)"), "{all}");
     }
 
     #[test]

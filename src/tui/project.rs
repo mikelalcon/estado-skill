@@ -489,11 +489,14 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         .get(v.plan)
         .map(Plan::counts)
         .unwrap_or_default();
-    let title = if is_past(v) {
+    let mut title = if is_past(v) {
         format!("estado · {} · plan {} (read-only)", v.name, v.plan + 1)
     } else {
         format!("estado · {}", v.name)
     };
+    if v.board.detail {
+        title.push_str(" · detail");
+    }
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
     f.render_widget(Paragraph::new(row(&title, &right, w, HEAD)), rows[0]);
 
@@ -1466,6 +1469,23 @@ pub(crate) mod tests {
         );
         assert_eq!(app.screen, Screen::Project);
         assert!(press(&mut app, KeyCode::Char('q')), "only q quits");
+    }
+
+    #[test]
+    fn header_marks_detail_mode_only_when_on() {
+        let base = "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"A\"\n";
+        let off = draw(base, 80, 20, false);
+        assert!(!off[0].contains("detail"), "{}", off[0]);
+        let on = format!("{base}2026-12-10T10:01:00+00:00 DETAIL_ON\n");
+        let l = draw(&on, 80, 20, false);
+        assert!(l[0].contains("· detail"), "{}", l[0]);
+        let l = draw(
+            &format!("{on}2026-12-10T10:02:00+00:00 DETAIL_OFF\n"),
+            80,
+            20,
+            false,
+        );
+        assert!(!l[0].contains("detail"), "{}", l[0]);
     }
 
     #[test]
