@@ -60,6 +60,10 @@ spellings alike. `[x]` marks an optional argument.
 | `QUESTION_RETIRED` | Qn "why" | question becomes RETIRED (no longer relevant) |
 | `QUESTION_RECALLED` | Qn | the user asked for this open question to be asked again |
 | `QUESTION_DELIVERED` | Qn | the recall of Qn was handed to the agent |
+| `QUESTION_PICK` | Qn N% "text" | the asking agent's pick for open Qn and how sure it is (latest wins) |
+| `QUESTION_OPTION` | Qn "text" | a choice offered with open Qn; they add up in order, at most 9 |
+| `QUESTION_WHY` | Qn "text" | why Qn is asked (latest wins) |
+| `QUESTION_PRIORITY` | Qn P0-P3 | how urgent the answer is: P0 nothing can move, P1 blocks most or critical work, P2 important but work goes on, P3 can wait (latest wins) |
 | `DECISION` | Dn [Qn] [task] "decision and why" | a recorded decision |
 | `SESSION` | agent session-id ["start folder"] | an agent session worked here (resume: `cd "start folder"`) |
 | `BACKFILL_START` | "how it was reconstructed" | following lines were reconstructed by `estado import` |

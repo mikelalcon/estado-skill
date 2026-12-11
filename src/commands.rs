@@ -84,6 +84,25 @@ pub const MAX_TEXT: usize = 16 * 1024;
 /// Longest project description, in characters: it has to fit one screen row.
 pub const MAX_ABOUT: usize = 100;
 
+/// Longest pick or option, in characters.
+pub const MAX_CHOICE: usize = 200;
+
+/// Most options one question offers: the viewer picks them with keys 1-9.
+pub const MAX_OPTIONS: usize = 9;
+
+fn choice_text(what: &str, text: &str) -> Result<(), CmdError> {
+    let n = text.chars().count();
+    if text.trim().is_empty() {
+        return usage(format!("the {what} is empty"));
+    }
+    if n > MAX_CHOICE {
+        return usage(format!(
+            "the {what} is too long: {n} characters, max {MAX_CHOICE}"
+        ));
+    }
+    Ok(())
+}
+
 /// The one validator for an event against the board: the same rules for the
 /// write verbs and for `estado import`. `Ok(Some(w))` is a warning for an odd
 /// transition; `Err` is a rejection.
@@ -171,6 +190,35 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             if let Some(t) = task {
                 live(plan, *t)?;
+            }
+            None
+        }
+        Event::Pick { q, text, .. } => {
+            open_question(plan, *q)?;
+            choice_text("pick", text)?;
+            None
+        }
+        Event::QOption { q, text } => {
+            open_question(plan, *q)?;
+            choice_text("option", text)?;
+            if plan.questions[q].options.len() >= MAX_OPTIONS {
+                return usage(format!(
+                    "{q} has {MAX_OPTIONS} options already; at most 9 options"
+                ));
+            }
+            None
+        }
+        Event::Priority { q, .. } => {
+            open_question(plan, *q)?;
+            None
+        }
+        Event::Why { q, text } => {
+            open_question(plan, *q)?;
+            if text.len() > MAX_TEXT {
+                return usage(format!(
+                    "text is {} bytes; the limit is {MAX_TEXT} (16 KiB)",
+                    text.len()
+                ));
             }
             None
         }
@@ -385,21 +433,56 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 ok(format!("plan {next} STARTED"), None),
             ))
         }),
-        Cmd::Ask { args } => {
+        Cmd::Ask {
+            args,
+            pick,
+            sure,
+            options,
+            why,
+            priority,
+        } => {
             let (task, text) = match args.as_slice() {
                 [t] => (None, t),
                 [k, t] => (Some(task_arg(k)?), t),
                 _ => return usage("usage: estado ask [TASK] \"question\""),
             };
-            store.transact(|b| {
+            if options.len() > MAX_OPTIONS {
+                return usage(format!("{} options; at most 9 options", options.len()));
+            }
+            let stamp = crate::clock::stamp(&crate::clock::now());
+            store.transact_many(|b| {
                 let q = b.alloc_q();
-                let ev = Event::Ask {
+                let mut evs = vec![Event::Ask {
                     q,
                     task,
                     text: text.clone(),
-                };
-                check(b, &ev)?;
-                Ok((ev, ok(q.to_string(), None)))
+                }];
+                if let (Some(p), Some(s)) = (pick, sure) {
+                    evs.push(Event::Pick {
+                        q,
+                        sure: *s,
+                        text: p.clone(),
+                    });
+                }
+                for o in options {
+                    evs.push(Event::QOption { q, text: o.clone() });
+                }
+                if let Some(w) = why {
+                    evs.push(Event::Why { q, text: w.clone() });
+                }
+                if let Some(p) = priority {
+                    evs.push(Event::Priority { q, p: *p });
+                }
+                // Each line is checked against the board with the lines before it applied.
+                let mut board = b.clone();
+                let mut lines = Vec::new();
+                for ev in evs {
+                    check(&board, &ev)?;
+                    let line = crate::format::render_entry(&stamp, ev.name(), &ev.args());
+                    board.push(&crate::format::parse_line(&line));
+                    lines.push(line);
+                }
+                Ok((lines, ok(q.to_string(), None)))
             })
         }
         Cmd::Answer { q, summary } => store.transact(|b| {

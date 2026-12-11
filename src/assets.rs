@@ -53,7 +53,7 @@ mod tests {
         ] {
             assert!(SKILL_MD.contains(v), "{v}");
         }
-        assert!(SKILL_MD.lines().count() < 180);
+        assert!(SKILL_MD.lines().count() < 210);
     }
 
     #[test]

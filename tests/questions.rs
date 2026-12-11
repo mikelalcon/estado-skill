@@ -1,0 +1,149 @@
+mod common;
+use common::*;
+
+fn run(root: &std::path::Path, home: &std::path::Path, a: &[&str]) -> assert_cmd::assert::Assert {
+    estado(root, home).args(a).assert()
+}
+
+#[test]
+fn ask_writes_pick_options_and_why_with_the_question() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Saves"]);
+    let q = ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "1",
+            "Keep old saves?",
+            "--pick",
+            "migrate on load",
+            "--sure",
+            "90%",
+            "--option",
+            "migrate on load",
+            "--option",
+            "- drop them",
+            "--why",
+            "format v2 changes chunk headers",
+            "--priority",
+            "p1",
+        ],
+    );
+    assert_eq!(q, "Q1");
+    assert_eq!(
+        log(&root)[2..],
+        [
+            format!("{T} OPEN_QUESTION Q1 1 \"Keep old saves?\""),
+            format!("{T} QUESTION_PICK Q1 90% \"migrate on load\""),
+            format!("{T} QUESTION_OPTION Q1 \"migrate on load\""),
+            format!("{T} QUESTION_OPTION Q1 \"- drop them\""),
+            format!("{T} QUESTION_WHY Q1 \"format v2 changes chunk headers\""),
+            format!("{T} QUESTION_PRIORITY Q1 P1"),
+        ]
+    );
+    // A plain ask still works, and text starting with `-` goes after `--`.
+    assert_eq!(ok(&root, &home, &["ask", "Anything else?"]), "Q2");
+    assert_eq!(
+        ok(&root, &home, &["ask", "1", "--why", "w", "--", "-x or -y?"]),
+        "Q3"
+    );
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} QUESTION_WHY Q3 \"w\"")
+    );
+    assert!(log(&root).contains(&format!("{T} OPEN_QUESTION Q3 1 \"-x or -y?\"")));
+}
+
+#[test]
+fn bad_pick_sure_or_options_exit_2_and_write_nothing() {
+    let (_d, root, home) = project();
+    let n = log(&root).len();
+    run(&root, &home, &["ask", "q?", "--pick", "x"]).code(2);
+    run(&root, &home, &["ask", "q?", "--sure", "80"]).code(2);
+    run(&root, &home, &["ask", "q?", "--pick", "x", "--sure", "101"]).code(2);
+    run(
+        &root,
+        &home,
+        &["ask", "q?", "--pick", "x", "--sure", "lots"],
+    )
+    .code(2);
+    run(&root, &home, &["ask", "q?", "--priority", "P4"]).code(2);
+    let mut ten = vec!["ask", "q?"];
+    for _ in 0..10 {
+        ten.extend(["--option", "o"]);
+    }
+    run(&root, &home, &ten)
+        .code(2)
+        .stderr(predicates::str::contains("at most 9 options"));
+    run(
+        &root,
+        &home,
+        &["ask", "q?", "--pick", &"x".repeat(201), "--sure", "5"],
+    )
+    .code(2)
+    .stderr(predicates::str::contains("200"));
+    assert_eq!(log(&root).len(), n);
+}
+
+#[test]
+fn status_and_handoff_show_the_pick() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Saves"]);
+    ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "1",
+            "Keep old saves?",
+            "--pick",
+            "migrate",
+            "--sure",
+            "90",
+            "--option",
+            "migrate",
+            "--option",
+            "drop",
+            "--why",
+            "v2 headers",
+            "--priority",
+            "2",
+        ],
+    );
+    ok(&root, &home, &["ask", "Blocker?", "--priority", "P0"]);
+    let s = ok(&root, &home, &["status"]);
+    assert!(
+        s.contains("OPEN_QUESTION Q1 P2 \"Keep old saves?\" task 1 PICK \"migrate\" 90%"),
+        "{s}"
+    );
+    let at = |n: &str| s.find(n).unwrap();
+    assert!(at("Q2 P0") < at("Q1 P2"), "most urgent first: {s}");
+    let h = ok(&root, &home, &["handoff"]);
+    assert!(
+        h.contains(
+            "- Q1 \"Keep old saves?\" (OPEN, P2, blocks task 1); pick \"migrate\", 90% sure"
+        ),
+        "{h}"
+    );
+    assert!(h.contains("options: 1 \"migrate\", 2 \"drop\""), "{h}");
+    assert!(h.contains("why: \"v2 headers\""), "{h}");
+}
+
+#[test]
+fn import_accepts_question_details_for_open_questions_only() {
+    let (_d, root, home) = project();
+    std::fs::write(
+        root.join(".estado/b.txt"),
+        "# estado log v1\n2026-12-01T09:00:00+00:00 OPEN_QUESTION Q1 \"q?\"\nQUESTION_PICK Q1 70% \"a\"\nQUESTION_OPTION Q1 \"a\"\nQUESTION_WHY Q1 \"because\"\nQUESTION_PICK Q1 75% \"b\"\n",
+    )
+    .unwrap();
+    run(&root, &home, &["import", ".estado/b.txt"]).success();
+    let b = estado::store::Store::new(root.clone()).board().unwrap();
+    let q = &b.current().questions[&estado::ids::QId(1)];
+    assert_eq!(q.pick, Some((75, "b".to_string())), "the latest pick wins");
+    assert_eq!(q.options, ["a"]);
+    assert_eq!(q.why.as_deref(), Some("because"));
+    std::fs::write(root.join(".estado/c.txt"), "QUESTION_PICK Q9 50% \"x\"\n").unwrap();
+    run(&root, &home, &["import", ".estado/c.txt"]).code(2);
+}

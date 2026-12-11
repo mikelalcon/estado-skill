@@ -261,13 +261,33 @@ fn render_in(
             QState::Answered(a) => format!("ANSWERED {}", quote(a)),
             QState::Retired(a) => format!("RETIRED {}", quote(a)),
         };
+        let prio = q.priority.map_or(String::new(), |p| format!(", P{p}"));
         let blocks = match q.task {
             Some(t) if q.state == QState::Open => format!(", blocks task {t}"),
             Some(t) => format!(", task {t}"),
             None => String::new(),
         };
         let mark = recon(plan, |e| matches!(e, Event::Ask { q: x, .. } if *x == q.q));
-        out.push(format!("- {} {} ({st}{blocks}){mark}", q.q, quote(&q.text)));
+        let pick = q.pick.as_ref().map_or(String::new(), |(sure, p)| {
+            format!("; pick {}, {sure}% sure", quote(p))
+        });
+        out.push(format!(
+            "- {} {} ({st}{prio}{blocks}){mark}{pick}",
+            q.q,
+            quote(&q.text)
+        ));
+        if !q.options.is_empty() {
+            let opts: Vec<String> = q
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{} {}", i + 1, quote(o)))
+                .collect();
+            out.push(format!("  - options: {}", opts.join(", ")));
+        }
+        if let Some(w) = &q.why {
+            out.push(format!("  - why: {}", quote(w)));
+        }
     }
     out.push(String::new());
 

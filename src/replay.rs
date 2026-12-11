@@ -56,6 +56,14 @@ pub struct Question {
     pub asked: Ts,
     /// The user asked (in the viewer) for this question to be asked again, and it was not delivered yet.
     pub recall_pending: bool,
+    /// The asking agent's pick and how sure it is, 0-100 (latest `QUESTION_PICK`).
+    pub pick: Option<(u8, String)>,
+    /// Choices offered with the question, in order.
+    pub options: Vec<String>,
+    /// Why it is asked (latest `QUESTION_WHY`).
+    pub why: Option<String>,
+    /// 0 (P0, nothing can move) to 3 (P3, can wait); latest `QUESTION_PRIORITY`.
+    pub priority: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,11 +228,15 @@ impl Plan {
         (done, total)
     }
 
+    /// Open questions, most urgent first (P0 to P3, then no priority), then by id.
     pub fn open_questions(&self) -> Vec<&Question> {
-        self.questions
+        let mut open: Vec<&Question> = self
+            .questions
             .values()
             .filter(|q| q.state == QState::Open)
-            .collect()
+            .collect();
+        open.sort_by_key(|q| (q.priority.unwrap_or(4), q.q));
+        open
     }
 
     /// Open questions whose recall is still waiting for delivery, in id order.
@@ -380,8 +392,32 @@ impl Plan {
                         state: QState::Open,
                         asked: at,
                         recall_pending: false,
+                        pick: None,
+                        options: Vec::new(),
+                        why: None,
+                        priority: None,
                     },
                 );
+            }
+            Event::Priority { q, p } => {
+                if let Some(x) = self.questions.get_mut(q) {
+                    x.priority = Some(*p);
+                }
+            }
+            Event::Pick { q, sure, text } => {
+                if let Some(x) = self.questions.get_mut(q) {
+                    x.pick = Some((*sure, text.clone()));
+                }
+            }
+            Event::QOption { q, text } => {
+                if let Some(x) = self.questions.get_mut(q) {
+                    x.options.push(text.clone());
+                }
+            }
+            Event::Why { q, text } => {
+                if let Some(x) = self.questions.get_mut(q) {
+                    x.why = Some(text.clone());
+                }
             }
             Event::Answer { q, summary } => {
                 if let Some(question) = self.questions.get_mut(q) {

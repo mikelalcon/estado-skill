@@ -116,6 +116,27 @@ pub enum Event {
     DetailOff {
         reason: Option<String>,
     },
+    /// The asking agent's pick for an open question and how sure it is (latest wins).
+    Pick {
+        q: QId,
+        sure: u8,
+        text: String,
+    },
+    /// A choice offered with an open question (they add up, in order).
+    QOption {
+        q: QId,
+        text: String,
+    },
+    /// Why the question is asked (latest wins).
+    Why {
+        q: QId,
+        text: String,
+    },
+    /// How urgent an answer is, 0 (P0: nothing can move) to 3 (P3: can wait); latest wins.
+    Priority {
+        q: QId,
+        p: u8,
+    },
     /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
     About {
         text: String,
@@ -172,6 +193,10 @@ pub const EVENT_NAMES: &[&str] = &[
     "QUESTION_RETIRED",
     "QUESTION_RECALLED",
     "QUESTION_DELIVERED",
+    "QUESTION_PICK",
+    "QUESTION_OPTION",
+    "QUESTION_WHY",
+    "QUESTION_PRIORITY",
     "DECISION",
     "SESSION",
     "BACKFILL_START",
@@ -222,6 +247,10 @@ impl Event {
             Event::Retire { .. } => "QUESTION_RETIRED",
             Event::Recalled { .. } => "QUESTION_RECALLED",
             Event::Delivered { .. } => "QUESTION_DELIVERED",
+            Event::Pick { .. } => "QUESTION_PICK",
+            Event::QOption { .. } => "QUESTION_OPTION",
+            Event::Why { .. } => "QUESTION_WHY",
+            Event::Priority { .. } => "QUESTION_PRIORITY",
             Event::Decide { .. } => "DECISION",
             Event::Session { .. } => "SESSION",
             Event::BackfillStart { .. } => "BACKFILL_START",
@@ -296,6 +325,9 @@ impl Event {
                 vec![word(q), text(t)]
             }
             Event::Recalled { q } | Event::Delivered { q } => vec![word(q)],
+            Event::Pick { q, sure, text: t } => vec![word(q), word(format!("{sure}%")), text(t)],
+            Event::QOption { q, text: t } | Event::Why { q, text: t } => vec![word(q), text(t)],
+            Event::Priority { q, p } => vec![word(q), word(format!("P{p}"))],
             Event::Decide {
                 d,
                 q,
@@ -420,6 +452,23 @@ impl Event {
             },
             "QUESTION_RECALLED" => Event::Recalled { q: a.q()? },
             "QUESTION_DELIVERED" => Event::Delivered { q: a.q()? },
+            "QUESTION_PICK" => Event::Pick {
+                q: a.q()?,
+                sure: a.pct()?,
+                text: a.text()?,
+            },
+            "QUESTION_OPTION" => Event::QOption {
+                q: a.q()?,
+                text: a.text()?,
+            },
+            "QUESTION_WHY" => Event::Why {
+                q: a.q()?,
+                text: a.text()?,
+            },
+            "QUESTION_PRIORITY" => Event::Priority {
+                q: a.q()?,
+                p: parse_priority(&a.word()?)?,
+            },
             "DECISION" => Event::Decide {
                 d: a.d()?,
                 q: a.q(),
@@ -500,5 +549,14 @@ impl Args<'_> {
             }
             Token::Text(_) => None,
         })
+    }
+}
+
+/// `P0`..`P3` (or `p2`, or a bare `0`..`3`) as 0..=3.
+pub fn parse_priority(s: &str) -> Option<u8> {
+    let n = s.strip_prefix(['P', 'p']).unwrap_or(s);
+    match n.parse::<u8>() {
+        Ok(p) if p <= 3 && !n.starts_with('+') => Some(p),
+        _ => None,
     }
 }

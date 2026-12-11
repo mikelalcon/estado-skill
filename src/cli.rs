@@ -152,8 +152,26 @@ pub enum Cmd {
     },
     /// Ask a question; prints the new id
     Ask {
-        #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[TASK] TEXT")]
+        /// Hyphen values are not taken here, so the flags after the text still parse; a
+        /// question that starts with `-` goes after `--`.
+        #[arg(num_args = 1..=2, value_name = "[TASK] TEXT")]
         args: Vec<String>,
+        /// What you would choose (with --sure)
+        #[arg(long, allow_hyphen_values = true, requires = "sure")]
+        pick: Option<String>,
+        /// How sure you are that the pick is right: 0-100 (a trailing % is fine)
+        #[arg(long, value_parser = parse_sure, requires = "pick")]
+        sure: Option<u8>,
+        /// A choice the user can take from the viewer (repeat, up to 9)
+        #[arg(long = "option", allow_hyphen_values = true, value_name = "TEXT")]
+        options: Vec<String>,
+        /// Why you ask: what depends on it, what you know so far
+        #[arg(long, allow_hyphen_values = true)]
+        why: Option<String>,
+        /// How urgent: P0 nothing can move, P1 blocks most or critical work, P2 important
+        /// but work goes on, P3 can wait
+        #[arg(long, value_parser = parse_priority_arg)]
+        priority: Option<u8>,
     },
     Answer {
         q: QId,
@@ -198,4 +216,18 @@ pub enum Cmd {
     },
     Install(InstallArgs),
     Uninstall(InstallArgs),
+}
+
+/// `--sure`: a whole number from 0 to 100, with or without a trailing `%`.
+fn parse_sure(s: &str) -> Result<u8, String> {
+    let n = s.strip_suffix('%').unwrap_or(s);
+    match n.parse::<u8>() {
+        Ok(v) if v <= 100 => Ok(v),
+        _ => Err(format!("{s:?} is not a percentage from 0 to 100")),
+    }
+}
+
+/// `--priority`: P0 to P3 (or 0 to 3).
+fn parse_priority_arg(s: &str) -> Result<u8, String> {
+    crate::event::parse_priority(s).ok_or_else(|| format!("{s:?} is not a priority from P0 to P3"))
 }

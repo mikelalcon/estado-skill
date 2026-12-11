@@ -172,12 +172,16 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .open_questions()
         .into_iter()
         .map(|q| {
-            let mut s = format!("OPEN_QUESTION {} {}", q.q, quote(&q.text));
+            let p = q.priority.map_or(String::new(), |p| format!(" P{p}"));
+            let mut s = format!("OPEN_QUESTION {}{p} {}", q.q, quote(&q.text));
             if q.recall_pending {
                 s.push_str(" RECALLED");
             }
             if let Some(t) = q.task {
                 s.push_str(&format!(" task {t}"));
+            }
+            if let Some((sure, pick)) = &q.pick {
+                s.push_str(&format!(" PICK {} {sure}%", quote(pick)));
             }
             s
         })

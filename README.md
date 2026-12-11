@@ -193,7 +193,8 @@ estado fail 9.1 "reason"
 estado cancel 9.1 "reason"
 estado rename 9.1 "new title"
 estado delete 9.1 ["reason"]              created by mistake (hidden)
-estado ask [9.2] "question"               -> Q3
+estado ask [9.2] "question" --priority P1 --pick "my choice" --sure 80 [--option "A"]... [--why "context"]
+                                          -> Q3 (priority, pick and options are optional)
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
 estado decide [Q3] [9.1] "decision, and why"   -> D2

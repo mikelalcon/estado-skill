@@ -42,7 +42,8 @@ estado fail 9.1 "reason"
 estado cancel 9.1 "reason"                decided not to do it (stays visible)
 estado rename 9.1 "new title"
 estado delete 9.1 ["reason"]              created by mistake (hidden)
-estado ask [9.2] "question"               -> Q3   (task id first, optional)
+estado ask [9.2] "question" --priority P1 --pick "what you'd choose" --sure 80
+          [--option "A"]... [--why "context"]  -> Q3   (task id first, optional; 9 options max)
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
 estado decide [Q3] [9.1] "decision, and why"   -> D2
@@ -127,8 +128,14 @@ message, in the same form. `estado status` marks a recalled question as RECALLED
 
 The log-line format belongs to the log file. In chat, write normally:
 
-- Ask questions in plain language, labeled with their id, e.g. "Q3: should saves be
-  compressed?". The user can then say "let's talk about Q3".
+- Ask questions in plain language, labeled with their id, with your pick and how sure you
+  are that it is right, e.g. "Q3: should saves be compressed? I'd compress them, 80% sure".
+  The user can then say "let's talk about Q3", or just "go ahead" when you are sure.
+  Be honest with the number: low when it hangs on the user's taste or facts you lack.
+  Log the same pick and number (`--pick`, `--sure`); add `--option` for distinct choices.
+- Give every question a priority: P0 nothing can move until it is answered, P1 it blocks
+  most of the work or a critical part, P2 important but work goes on, P3 nothing is blocked
+  (the user can step away). Say it in chat too: "Q3 (P2): …".
 - When asked how things are going, summarize in a few plain sentences. Don't paste raw
   log lines or `estado status` output as the answer.
 

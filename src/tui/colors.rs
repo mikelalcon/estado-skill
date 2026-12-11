@@ -18,9 +18,15 @@ pub fn event_color(ev: &Event) -> Option<Color> {
         Stall { .. } => Color::Yellow,
         Fail { .. } => Color::Red,
         Cancel { .. } | Delete { .. } | Clean { .. } => Color::DarkGray,
-        Ask { .. } | Answer { .. } | Retire { .. } | Recalled { .. } | Delivered { .. } => {
-            Color::Magenta
-        }
+        Ask { .. }
+        | Answer { .. }
+        | Retire { .. }
+        | Recalled { .. }
+        | Delivered { .. }
+        | Pick { .. }
+        | QOption { .. }
+        | Why { .. }
+        | Priority { .. } => Color::Magenta,
         Decide { .. } => Color::LightMagenta,
         Committed { .. } | NoCommit { .. } | Pushed { .. } | Pr { .. } => Color::LightBlue,
         Session { .. }
