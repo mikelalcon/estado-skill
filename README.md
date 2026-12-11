@@ -145,7 +145,7 @@ working, yellow stalled, red failed, magenta questions.
 | `PgUp` / `PgDn` | move a window's height (page the card and timeline) |
 | mouse wheel | scroll the window under the pointer |
 | `Enter`, click | on an open question, the default: when the agent is at least 90% sure of its pick, accept it; otherwise ask the question again in the agent's chat (💬 until delivered). On a task: its card (`j`/`k` scroll, `Esc` or `←` goes back). On a decision: its card, what was decided and the alternatives not taken, and why (Enter there opens its task). On a recent event: the card of its decision or task. A click counts when the button is released on the line it went down on, so a drag sends nothing |
-| `→` | details: a question's card (why it is asked, the options, the agent's pick and how sure it is), or the task's card. On a question card: `y` accept the pick, `1`-`9` choose an option, `n` reject the pick, `a` ask again. The agent confirms your reply in chat before it records the answer |
+| `→` | details: a question's card (why it is asked, the options, the agent's pick and how sure it is), or the task's card. On a question card, a reply menu: `↑`/`↓` move through the options, accept or reject the pick and ask again, `Enter` sends (shortcuts: `1`-`9`, `y`, `n`, `a`). The agent confirms your reply in chat before it records the answer |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
 | `Esc`, `←` | go back |
 | `t` | timeline |

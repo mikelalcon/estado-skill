@@ -808,6 +808,8 @@ struct App {
     pending_only: bool,
     /// How many recent events the project screen lists; see `ProjectView::recent`.
     recent: usize,
+    /// The highlighted item of the question card's reply menu.
+    menu: usize,
 }
 
 impl App {
@@ -844,6 +846,7 @@ impl App {
             card_from: None,
             pending_only: false,
             recent: 0,
+            menu: 0,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
@@ -979,7 +982,13 @@ impl App {
                 card::max_scroll(p, id, &clock::now(), self.area, self.on_remote(id))
             }),
             Screen::Question(q) => self.card_plan().map_or(0, |p| {
-                qcard::max_scroll(p, q, clock::now().timestamp(), self.area)
+                qcard::max_scroll(
+                    p,
+                    q,
+                    clock::now().timestamp(),
+                    self.area,
+                    self.menu_cursor(q),
+                )
             }),
             Screen::Decision(d) => self.card_plan().map_or(0, |p| {
                 dcard::max_scroll(p, d, clock::now().timestamp(), self.area)
@@ -1218,6 +1227,11 @@ impl App {
                 self.remember_card_origin();
                 self.screen = Screen::Question(q);
                 self.scroll = 0;
+                self.menu = self
+                    .card_plan()
+                    .and_then(|p| p.questions.get(&q))
+                    .map_or(0, qcard::default_item);
+                self.scroll = self.menu_scroll(q);
             }
             _ => self.activate(t),
         }
@@ -1230,6 +1244,30 @@ impl App {
         self.remember_card_origin();
         self.screen = Screen::Decision(d);
         self.scroll = 0;
+    }
+
+    /// The question card's menu cursor, when its replies are on: an open question of the
+    /// live plan, opened from the live project screen.
+    fn menu_cursor(&self, q: QId) -> Option<usize> {
+        let last = self.last_plan();
+        let live = self
+            .card_from
+            .is_some_and(|c| c.screen == Screen::Project && c.plan == last);
+        let open = self
+            .card_plan()
+            .and_then(|p| p.questions.get(&q))
+            .is_some_and(|x| x.state == crate::replay::QState::Open);
+        (live && open).then_some(self.menu)
+    }
+
+    /// The card scroll that keeps the menu's highlight in view.
+    fn menu_scroll(&self, q: QId) -> u16 {
+        match (self.card_plan(), self.menu_cursor(q)) {
+            (Some(p), Some(c)) => {
+                qcard::follow(p, q, clock::now().timestamp(), self.area, c, self.scroll)
+            }
+            _ => self.scroll,
+        }
     }
 
     fn remember_card_origin(&mut self) {
@@ -1423,12 +1461,8 @@ impl App {
             }
             Screen::Question(q) => {
                 if let Some(p) = self.card_plan() {
-                    // Replies only for the live plan's questions: not once a new plan began.
-                    let last = self.last_plan();
-                    let live = self
-                        .card_from
-                        .is_some_and(|c| c.screen == Screen::Project && c.plan == last);
-                    qcard::render(f, area, p, q, clock::now().timestamp(), self.scroll, live);
+                    let cursor = self.menu_cursor(q);
+                    qcard::render(f, area, p, q, clock::now().timestamp(), self.scroll, cursor);
                 }
             }
             Screen::Card(id) => {
@@ -1477,7 +1511,7 @@ impl App {
                 card::max_scroll(p, id, &clock::now(), area, self.on_remote(id))
             }),
             Screen::Question(q) => self.card_plan().map_or(0, |p| {
-                qcard::max_scroll(p, q, clock::now().timestamp(), area)
+                qcard::max_scroll(p, q, clock::now().timestamp(), area, self.menu_cursor(q))
             }),
             Screen::Decision(d) => self.card_plan().map_or(0, |p| {
                 dcard::max_scroll(p, d, clock::now().timestamp(), area)
@@ -1493,6 +1527,25 @@ impl App {
                     Some((Some(RecallHow::Option), Some(c as u8 - b'0')))
                 }
                 _ => None,
+            };
+            // With the reply menu on: arrows move the highlight and Enter sends it.
+            let items = self
+                .card_plan()
+                .and_then(|p| p.questions.get(&q))
+                .map_or(Vec::new(), qcard::menu);
+            let how = match (k.code, self.menu_cursor(q)) {
+                (KeyCode::Enter, Some(c)) => items.get(c).map(|it| (it.how, it.n)),
+                (KeyCode::Up | KeyCode::Char('k'), Some(c)) => {
+                    self.menu = c.saturating_sub(1);
+                    self.scroll = self.menu_scroll(q);
+                    return false;
+                }
+                (KeyCode::Down | KeyCode::Char('j'), Some(c)) => {
+                    self.menu = (c + 1).min(items.len().saturating_sub(1));
+                    self.scroll = self.menu_scroll(q);
+                    return false;
+                }
+                _ => how,
             };
             if let Some((how, n)) = how {
                 // Back on the list, where the 💬 shows the reply is on its way.
@@ -3076,6 +3129,49 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Right);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+    }
+
+    #[test]
+    fn arrows_move_the_question_card_menu_and_enter_sends() {
+        let (d, mut app) = app_with(&pick_log());
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.selected, Some(q(2)));
+        // The highlight starts on the pick, option 2.
+        press(&mut app, KeyCode::Right);
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("▸ 2  drop  ← my pick")),
+            "{l:#?}"
+        );
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("▸ 1  keep")),
+            "stops at the top: {l:#?}"
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Project);
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q2 option \"1. keep\"\n"));
+        // Options, accept, reject: two down from the pick is "Reject my pick".
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q2 reject \"drop\"\n"));
+        // The last item asks again; the highlight stops there.
+        press(&mut app, KeyCode::Right);
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q2\n"));
+        // No options: the highlight starts on accepting the pick.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(q(1)));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        assert!(log_text(&d).ends_with("QUESTION_RECALLED Q1 accept \"keep\"\n"));
     }
 
     #[test]
