@@ -118,6 +118,8 @@ pub struct Message {
     pub from: Option<String>,
     pub at: Ts,
     pub delivered: bool,
+    /// The agent's answers, in order.
+    pub replies: Vec<(Ts, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -407,7 +409,8 @@ impl Plan {
             | Event::DetailOff { .. }
             | Event::About { .. }
             | Event::Message { .. }
-            | Event::MessageDelivered { .. } => {}
+            | Event::MessageDelivered { .. }
+            | Event::MessageReply { .. } => {}
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
                 if self.questions.contains_key(q) {
@@ -606,7 +609,13 @@ impl Board {
                     from,
                     at: entry.at,
                     delivered: false,
+                    replies: Vec::new(),
                 });
+            }
+            Some(Event::MessageReply { m, text }) => {
+                if let Some(x) = self.messages.get_mut(&m) {
+                    x.replies.push((entry.at, text));
+                }
             }
             Some(Event::MessageDelivered { m }) => {
                 if let Some(x) = self.messages.get_mut(&m) {

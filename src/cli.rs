@@ -149,6 +149,12 @@ pub enum Cmd {
         #[arg(long)]
         from: Option<String>,
     },
+    /// Answer the user's message Mn (shown under it in the viewer)
+    Reply {
+        m: crate::ids::MId,
+        /// Text starting with `-` goes after `--`
+        text: String,
+    },
     /// Set the project's one-line description (max 100 characters; latest wins)
     About {
         #[arg(allow_hyphen_values = true)]

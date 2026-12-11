@@ -679,3 +679,27 @@ fn hooks_touch_the_active_file() {
         .success();
     assert!(root.join(".estado/active").exists());
 }
+
+#[test]
+fn a_viewer_message_mid_turn_does_not_count_as_logging() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    hook(&root, &home, "claude", "prompt", &stdin_for(&root, ""));
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    // The user writes from the viewer; estado wait delivers it.
+    estado(&root, &home)
+        .args(["message", "hi"])
+        .assert()
+        .success();
+    estado::recall::deliver(&estado::store::Store::new(root.clone())).unwrap();
+    let (_, out) = hook(
+        &root,
+        &home,
+        "claude",
+        "stop",
+        &stdin_for(&root, r#","stop_hook_active":false"#),
+    );
+    assert_eq!(json(&out)["decision"], "block", "{out}");
+}

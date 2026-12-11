@@ -237,6 +237,8 @@ fn turn_file(root: &Path, session_id: Option<&str>) -> PathBuf {
 
 /// Size of the log without the recall bookkeeping lines: those are written by
 /// the viewer and the waiter mid-turn and are not the agent's progress.
+/// The log's size without the lines the viewer and the waiter write (recalls, replies from
+/// the viewer, messages), so only the agent's own logging counts as progress.
 fn log_len(store: &Store) -> u64 {
     let Ok(bytes) = std::fs::read(store.log_path()) else {
         return 0;
@@ -246,7 +248,7 @@ fn log_len(store: &Store) -> u64 {
         .filter(|l| {
             !matches!(
                 l.split_whitespace().nth(1),
-                Some("QUESTION_RECALLED" | "QUESTION_DELIVERED")
+                Some("QUESTION_RECALLED" | "QUESTION_DELIVERED" | "MESSAGE" | "MESSAGE_DELIVERED")
             )
         })
         .map(|l| l.len() as u64 + 1)

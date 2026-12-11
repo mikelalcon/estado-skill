@@ -317,6 +317,7 @@ pub(crate) fn phrase(e: &Event) -> Option<String> {
         Context { .. } => "context added".into(),
         Message { text, .. } => format!("you: {text}"),
         MessageDelivered { m } => format!("{m} reached the agent"),
+        MessageReply { m, text } => format!("agent replied to {m}: {text}"),
         DetailOn { .. } => "detail mode on".into(),
         DetailOff { .. } => "detail mode off".into(),
         About { text } => format!("project description: {text}"),

@@ -120,3 +120,28 @@ fn old_labelled_lines_still_parse() {
     assert!(s.contains("MESSAGE M1 \"from before\" WAITING"), "{s}");
     assert!(s.contains("MESSAGE M2 \"also\" from pixel WAITING"), "{s}");
 }
+
+#[test]
+fn reply_adds_to_the_message() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["message", "Is the build green?"]);
+    assert_eq!(
+        ok(&root, &home, &["reply", "M1", "Yes, all 14 suites pass"]),
+        "M1 REPLIED"
+    );
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} MESSAGE_REPLY M1 \"Yes, all 14 suites pass\"")
+    );
+    let b = estado::store::Store::new(root.clone()).board().unwrap();
+    let m = &b.messages[&"M1".parse().unwrap()];
+    assert_eq!(m.replies.len(), 1);
+}
+
+#[test]
+fn reply_to_unknown_message_or_blank_exits_2() {
+    let (_d, root, home) = project();
+    run(&root, &home, &["reply", "M9", "hi"]).code(2);
+    ok(&root, &home, &["message", "x"]);
+    run(&root, &home, &["reply", "M1", " "]).code(2);
+}

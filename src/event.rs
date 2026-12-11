@@ -156,6 +156,11 @@ pub enum Event {
     MessageDelivered {
         m: MId,
     },
+    /// The agent's answer to a message (they add up, in order).
+    MessageReply {
+        m: MId,
+        text: String,
+    },
     /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
     About {
         text: String,
@@ -215,6 +220,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "QUESTION_PICK",
     "MESSAGE",
     "MESSAGE_DELIVERED",
+    "MESSAGE_REPLY",
     "DECISION_ALT",
     "QUESTION_OPTION",
     "QUESTION_WHY",
@@ -272,6 +278,7 @@ impl Event {
             Event::Pick { .. } => "QUESTION_PICK",
             Event::Message { .. } => "MESSAGE",
             Event::MessageDelivered { .. } => "MESSAGE_DELIVERED",
+            Event::MessageReply { .. } => "MESSAGE_REPLY",
             Event::DecisionAlt { .. } => "DECISION_ALT",
             Event::QOption { .. } => "QUESTION_OPTION",
             Event::Why { .. } => "QUESTION_WHY",
@@ -367,6 +374,7 @@ impl Event {
                 v
             }
             Event::MessageDelivered { m } => vec![word(m)],
+            Event::MessageReply { m, text: t } => vec![word(m), text(t)],
             Event::Decide {
                 d,
                 q,
@@ -521,6 +529,10 @@ impl Event {
                 }
             }
             "MESSAGE_DELIVERED" => Event::MessageDelivered { m: a.word_as()? },
+            "MESSAGE_REPLY" => Event::MessageReply {
+                m: a.word_as()?,
+                text: a.text()?,
+            },
             "DECISION_ALT" => Event::DecisionAlt {
                 d: a.d()?,
                 text: a.text()?,

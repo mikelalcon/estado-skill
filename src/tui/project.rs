@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
@@ -1483,6 +1483,14 @@ impl App {
         self.notice = Some(notice);
     }
 
+    /// Pasted text: into the compose box as one line; ignored anywhere else.
+    fn paste(&mut self, text: &str) {
+        if let Some(c) = self.compose.as_mut() {
+            let flat: Vec<&str> = text.lines().map(str::trim_end).collect();
+            c.text.push_str(&flat.join(" "));
+        }
+    }
+
     /// Keys while the compose box is open: they all belong to it.
     fn key_compose(&mut self, k: KeyEvent) -> bool {
         let Some(c) = self.compose.as_mut() else {
@@ -1503,6 +1511,10 @@ impl App {
 
     fn mouse(&mut self, m: MouseEvent, area: Rect) {
         self.area = area;
+        // While a message is being written, only the keyboard counts.
+        if self.compose.is_some() {
+            return;
+        }
         let wheel = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let over = self
             .project_view()
@@ -1880,6 +1892,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
                     }
                     dirty = true;
                 }
+                Event::Paste(text) => {
+                    app.paste(&text);
+                    dirty = true;
+                }
                 Event::Mouse(m) => {
                     let size = terminal.size()?;
                     app.mouse(m, Rect::new(0, 0, size.width, size.height));
@@ -1908,14 +1924,22 @@ pub fn run(start: Start, recent: usize) -> std::io::Result<()> {
     // ratatui's panic hook restores the screen; mouse capture is ours to release too.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         previous(info);
     }));
     install_stop_handlers();
-    let result = crossterm::execute!(std::io::stdout(), EnableMouseCapture)
+    let result = crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
         .and_then(|()| event_loop(&mut terminal, &mut app));
     restore_stop_handlers();
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     ratatui::restore();
     result
 }
@@ -3484,6 +3508,32 @@ pub(crate) mod tests {
             l.iter().any(|s| s.contains("M1 reached the agent")),
             "{l:#?}"
         );
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_while_the_compose_box_is_open() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Char('m'));
+        let y = row_of(&app, "Keep it?");
+        click(&mut app, 4, y);
+        let y = row_of(&app, "beta");
+        click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Project);
+        assert!(app.compose.is_some());
+        assert_eq!(log_text(&d), before);
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_box_as_one_line_and_is_ignored_elsewhere() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let before = log_text(&d);
+        app.paste("quit\nagain");
+        assert_eq!((app.screen, app.compose.is_none()), (Screen::Project, true));
+        press(&mut app, KeyCode::Char('m'));
+        app.paste("first line\nagain q");
+        assert_eq!(app.compose.as_ref().unwrap().text, "first line again q");
+        assert_eq!(log_text(&d), before);
     }
 
     #[test]

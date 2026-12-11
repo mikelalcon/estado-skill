@@ -149,7 +149,7 @@ working, yellow stalled, red failed, magenta questions.
 | `Enter`, click | on an open question, the default: when the agent is at least 90% sure of its pick, accept it; otherwise ask the question again in the agent's chat (💬 until delivered). On a task: its card (`j`/`k` scroll, `Esc` or `←` goes back). On a decision: its card, what was decided and the alternatives not taken, and why (Enter there opens its task). On a recent event: the card of its decision or task. A click counts when the button is released on the line it went down on, so a drag sends nothing |
 | `→` | details: a question's card (why it is asked, the options, the agent's pick and how sure it is), or the task's card. On a question card, a reply menu: `↑`/`↓` move through the options, accept or reject the pick and ask again, `Enter` sends (shortcuts: `1`-`9`, `y`, `n`, `a`). The agent confirms your reply in chat before it records the answer |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
-| `m` | write a message to the agent: an idea to plan, or a focus to change course (`Tab` switches, `Enter` sends). It reads it when it has a chance, like a message in its chat |
+| `m` | write a message to the agent: a correction, a new focus, a question, an idea (`Enter` sends, pasting works). It reads it when it has a chance, like a message in its chat, and its answer shows in Recent |
 | `Esc`, `←` | go back |
 | `t` | timeline |
 | `p` | past plans |
@@ -193,7 +193,8 @@ The agent runs these itself. You can too. `add`, `ask` and `decide` print the ne
 ```
 estado init                               start the log in the current folder
 estado about "what is being built"        the project's one-line description (max 100 characters)
-estado message focus|idea "text"          tell the agent to change course, or give it an idea to plan
+estado message "text"                     write to the agent: a correction, a new focus, a question, an idea
+estado reply M3 "text"                    the agent's answer to message M3 (shown in the viewer)
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1

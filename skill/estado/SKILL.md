@@ -30,6 +30,7 @@ At session start you may get an estado summary injected by a hook. If not, run
 ```
 estado init [--detail]                    start the log in the current folder
 estado about "what is being built"        one line, max 100 characters (latest wins)
+estado reply M3 "answer"                  answer the user's message M3
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
 estado start 9.1
@@ -131,10 +132,12 @@ message, in the same form. `estado status` marks a recalled question as RECALLED
 
 ## Messages from the user
 
-The user can message you from the viewer (delivered like a recalled question). Treat it
-like a message in your chat: finish what you are doing right now, then act on it.
-A focus message changes what you work on next: say in one line what you will do. An idea
-is something to plan: add tasks and subtasks, ask what you need, then carry on.
+The user can message you from the viewer; it reaches you like a recalled question. Read it
+like a message in your chat, whatever it is (a correction, a new focus, a question, an
+idea): finish what you are doing right now, then act on it. Answer every message with
+`estado reply M3 "…"` in a sentence or two; the user may be away from the terminal. A real
+question back goes through `estado ask`. `MESSAGE … WAITING` in `estado status` reaches
+you on its own: don't act on it from there.
 
 ## Talking to the user
 

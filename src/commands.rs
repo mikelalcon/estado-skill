@@ -217,6 +217,15 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::MessageReply { m, text } => {
+            if !board.messages.contains_key(m) {
+                return usage(format!("unknown message {m}"));
+            }
+            if text.trim().is_empty() || text.len() > MAX_TEXT {
+                return usage("the reply must be 1 byte to 16 KiB of text");
+            }
+            None
+        }
         Event::MessageDelivered { m } => {
             match board.messages.get(m) {
                 None => return usage(format!("unknown message {m}")),
@@ -459,6 +468,14 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             };
             check(b, &ev)?;
             Ok((ev, ok(format!("{m} SENT"), None)))
+        }),
+        Cmd::Reply { m, text } => store.transact(|b| {
+            let ev = Event::MessageReply {
+                m: *m,
+                text: text.clone(),
+            };
+            check(b, &ev)?;
+            Ok((ev, ok(format!("{m} REPLIED"), None)))
         }),
         Cmd::About { text } => {
             let now = crate::clock::now();
