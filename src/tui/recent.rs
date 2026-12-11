@@ -11,14 +11,20 @@ use crate::replay::Plan;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-/// Up to `n` lines for the plan's latest events, newest first, each cut to `width`:
-/// `<age>  [<task id>  ]<what happened>`. Events with no plain words (sessions, backfill
-/// markers) are skipped.
-pub fn lines(plan: &Plan, now: jiff::Timestamp, n: usize, width: usize) -> Vec<Line<'static>> {
+/// Up to `n` lines for the plan's latest events, newest first, each cut to `width` and
+/// paired with the event's index in `plan.timeline`: `<age>  [<task id>  ]<what happened>`.
+/// Events with no plain words (sessions, backfill markers) are skipped.
+pub fn lines(
+    plan: &Plan,
+    now: jiff::Timestamp,
+    n: usize,
+    width: usize,
+) -> Vec<(usize, Line<'static>)> {
     plan.timeline
         .iter()
+        .enumerate()
         .rev()
-        .filter_map(|it| {
+        .filter_map(|(i, it)| {
             let ev = it.event.as_ref()?;
             let mut words = phrase(ev)?;
             if it.reconstructed {
@@ -34,10 +40,9 @@ pub fn lines(plan: &Plan, now: jiff::Timestamp, n: usize, width: usize) -> Vec<L
             } else {
                 Style::new().fg(event_color(ev).unwrap_or(Color::Reset))
             };
-            Some(styled(
-                text,
-                &[(age.len(), DIM), (id.len(), Style::new())],
-                color,
+            Some((
+                i,
+                styled(text, &[(age.len(), DIM), (id.len(), Style::new())], color),
             ))
         })
         .take(n)
@@ -72,7 +77,7 @@ mod tests {
     fn newest_first_in_plain_words_with_ages_and_ids() {
         let board = replay(&parse_all(LOG));
         let l = lines(board.current(), at("2026-12-10T15:00:30Z"), 10, 80);
-        let t: Vec<String> = l.iter().map(text).collect();
+        let t: Vec<String> = l.iter().map(|(_, l)| text(l)).collect();
         assert_eq!(
             t,
             [
@@ -92,7 +97,7 @@ mod tests {
     fn takes_only_n_and_cuts_to_width() {
         let board = replay(&parse_all(LOG));
         let l = lines(board.current(), at("2026-12-10T15:00:30Z"), 2, 20);
-        let t: Vec<String> = l.iter().map(text).collect();
+        let t: Vec<String> = l.iter().map(|(_, l)| text(l)).collect();
         assert_eq!(t, ["    now  1  done: s…", " 2m ago  1  progres…"]);
         assert!(lines(board.current(), at("2026-12-10T15:00:30Z"), 0, 80).is_empty());
     }
@@ -101,7 +106,8 @@ mod tests {
     fn age_is_dim_and_words_take_the_event_color() {
         let board = replay(&parse_all(LOG));
         let l = lines(board.current(), at("2026-12-10T15:00:30Z"), 1, 80);
-        let spans = &l[0].spans;
+        assert_eq!(l[0].0, 7, "the TASK_DONE line's index in the timeline");
+        let spans = &l[0].1.spans;
         assert_eq!(spans[0].content, "    now  ");
         assert_eq!(spans[0].style.fg, Some(Color::DarkGray));
         assert_eq!(spans[1].content, "1  ");
@@ -117,9 +123,9 @@ mod tests {
 2026-12-10T08:00:01+00:00 BACKFILL_END 1\n";
         let board = replay(&parse_all(log));
         let l = lines(board.current(), at("2026-12-10T09:00:00Z"), 10, 80);
-        let t: Vec<String> = l.iter().map(text).collect();
+        let t: Vec<String> = l.iter().map(|(_, l)| text(l)).collect();
         assert_eq!(t, [" 9d ago  1  created (reconstructed)"]);
-        let last = l[0].spans.last().unwrap();
+        let last = l[0].1.spans.last().unwrap();
         assert_eq!(
             last.style.fg,
             Some(Color::DarkGray),

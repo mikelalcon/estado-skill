@@ -10,10 +10,12 @@ use crossterm::event::{
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{
+    Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::all::{self, ProjectSummary};
@@ -23,7 +25,7 @@ use super::{card, plans, recent, timeline};
 use crate::cli::Cmd;
 use crate::commands;
 use crate::event::Stall;
-use crate::ids::{QId, TaskId};
+use crate::ids::{DId, QId, TaskId};
 use crate::replay::{Board, Plan, Status, Task};
 use crate::store::{CmdError, Store};
 use crate::{clock, git, project, registry, status};
@@ -58,6 +60,9 @@ enum Screen {
 pub enum Target {
     Question(QId),
     Task(TaskId),
+    Decision(DId),
+    /// A recent event, by its index in the plan's timeline.
+    Event(usize),
 }
 
 /// One screen line and what a click or Enter on it means. The renderer and the hit test
@@ -85,7 +90,10 @@ pub struct ProjectView<'a> {
     pub delivery: &'a HashMap<TaskId, Delivery>,
     pub git_repo: bool,
     pub now: jiff::Timestamp,
-    pub scroll: u16,
+    /// Each window's scroll, by `Pane::index`.
+    pub scrolls: [u16; 4],
+    /// The window keys act on.
+    pub focus: Pane,
     pub home: Option<PathBuf>,
     pub selected: Option<Target>,
     /// One line shown in place of the footer.
@@ -205,17 +213,40 @@ fn poll_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= POLL
 }
 
-/// The OPEN QUESTIONS block, cut to `max_h` lines with a `… N more` row when it does not fit.
-fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<BodyLine> {
+/// The project screen's windows, top to bottom.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Questions,
+    Tasks,
+    Decisions,
+    Recent,
+}
+
+impl Pane {
+    pub const ALL: [Pane; 4] = [Pane::Questions, Pane::Tasks, Pane::Decisions, Pane::Recent];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The window a target lives in.
+    fn of(t: Target) -> Pane {
+        match t {
+            Target::Question(_) => Pane::Questions,
+            Target::Task(_) => Pane::Tasks,
+            Target::Decision(_) => Pane::Decisions,
+            Target::Event(_) => Pane::Recent,
+        }
+    }
+}
+
+/// One row per open question.
+fn question_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
     let Some(plan) = v.board.plans.get(v.plan) else {
         return Vec::new();
     };
-    let open = plan.open_questions();
-    if open.is_empty() || max_h < 2 {
-        return Vec::new();
-    }
     let past = is_past(v);
-    let mut rows: Vec<BodyLine> = open
+    plan.open_questions()
         .iter()
         .map(|q| {
             let task = q.task.map(|t| format!("task {t} · ")).unwrap_or_default();
@@ -227,7 +258,7 @@ fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<BodyLine> 
             };
             BodyLine {
                 line: row(
-                    &format!("  {}{mark}  {}", q.q, q.text),
+                    &format!("{}{mark}  {}", q.q, q.text),
                     &right,
                     width,
                     Style::new(),
@@ -235,40 +266,18 @@ fn question_lines(v: &ProjectView, width: usize, max_h: usize) -> Vec<BodyLine> 
                 target: Some(Target::Question(q.q)),
             }
         })
-        .collect();
-    let title = if past {
-        "❓ QUESTIONS LEFT OPEN WHEN THIS PLAN ENDED"
-    } else {
-        "❓ OPEN QUESTIONS"
-    };
-    let mut out = vec![BodyLine::plain(Line::styled(title, HEAD))];
-    if rows.len() + 2 > max_h {
-        let keep = max_h.saturating_sub(2);
-        let more = rows.len() - keep;
-        rows.truncate(keep);
-        out.extend(rows);
-        out.push(BodyLine::plain(Line::styled(
-            format!("  … {more} more"),
-            DIM,
-        )));
-    } else {
-        out.extend(rows);
-        out.push(BodyLine::plain(Line::raw("")));
-    }
-    out
+        .collect()
 }
 
 fn id_width<'a>(ids: impl Iterator<Item = &'a Task>) -> usize {
     ids.map(|t| t.id.to_string().width()).max().unwrap_or(0)
 }
 
-/// Tasks, decisions: the part that scrolls. Tasks are selectable; decisions are not.
-fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
+/// The task tree, and how many tasks the pending-only filter hides.
+fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
     let Some(plan) = v.board.plans.get(v.plan) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    let mut out = Vec::new();
-    out.push(BodyLine::plain(Line::styled("TASKS", HEAD)));
     let all = plan.visible_tasks();
     let tasks: Vec<&Task> = if v.pending_only {
         let open = |t: &Task| !matches!(t.status, Status::Done | Status::Cancelled);
@@ -282,23 +291,22 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
         all.clone()
     };
     let hidden = all.len() - tasks.len();
-    if v.pending_only {
-        out[0] = BodyLine::plain(Line::styled(
-            if hidden > 0 {
-                format!("TASKS  (pending only · {hidden} hidden)")
-            } else {
-                "TASKS  (pending only)".to_string()
-            },
-            HEAD,
-        ));
+    if tasks.is_empty() {
+        let note = if hidden > 0 {
+            "Nothing pending"
+        } else {
+            "No tasks yet"
+        };
+        return (vec![BodyLine::plain(Line::styled(note, DIM))], hidden);
     }
     let top_w = id_width(tasks.iter().copied().filter(|t| !t.id.is_sub()));
     let sub_w = id_width(tasks.iter().copied().filter(|t| t.id.is_sub()));
+    let mut out = Vec::new();
     for t in tasks {
         let (indent, idw) = if t.id.is_sub() {
-            ("    ", sub_w)
+            ("  ", sub_w)
         } else {
-            ("  ", top_w)
+            ("", top_w)
         };
         let left = format!(
             "{indent}{} {:<idw$} {}",
@@ -323,20 +331,47 @@ fn body_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
             target: Some(Target::Task(t.id)),
         });
     }
-    if !plan.decisions.is_empty() {
-        out.push(BodyLine::plain(Line::raw("")));
-        out.push(BodyLine::plain(Line::styled("DECISIONS", HEAD)));
-        let skip = plan.decisions.len().saturating_sub(3);
-        for d in &plan.decisions[skip..] {
-            out.push(BodyLine::plain(row(
-                &format!("  {}  {}", d.d, d.text),
-                "",
-                width,
-                Style::new(),
-            )));
-        }
+    (out, hidden)
+}
+
+/// Every decision, newest first.
+fn decision_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
+    let Some(plan) = v.board.plans.get(v.plan) else {
+        return Vec::new();
+    };
+    plan.decisions
+        .iter()
+        .rev()
+        .map(|d| {
+            let task = d.task.map(|t| format!("task {t} · ")).unwrap_or_default();
+            BodyLine {
+                line: row(
+                    &format!("{}  {}", d.d, d.text),
+                    &format!("{task}{}", ago(d.at, v.now)),
+                    width,
+                    Style::new(),
+                ),
+                target: Some(Target::Decision(d.d)),
+            }
+        })
+        .collect()
+}
+
+/// The live plan's latest events, newest first.
+fn recent_lines(v: &ProjectView, width: usize) -> Vec<BodyLine> {
+    if v.recent == 0 || is_past(v) {
+        return Vec::new();
     }
-    out
+    let Some(plan) = v.board.plans.get(v.plan) else {
+        return Vec::new();
+    };
+    recent::lines(plan, v.now, v.recent, width)
+        .into_iter()
+        .map(|(i, line)| BodyLine {
+            line,
+            target: Some(Target::Event(i)),
+        })
+        .collect()
 }
 
 fn resume_line(v: &ProjectView, width: usize) -> Option<Line<'static>> {
@@ -345,122 +380,192 @@ fn resume_line(v: &ProjectView, width: usize) -> Option<Line<'static>> {
     Some(Line::styled(fit(&format!("▶ resume: {cmd}"), width), HEAD))
 }
 
-fn max_body_scroll(lines: usize, height: u16) -> u16 {
+fn max_lines_scroll(lines: usize, height: u16) -> u16 {
     lines.saturating_sub(height as usize).min(u16::MAX as usize) as u16
 }
 
-/// Everything the project screen shows, laid out for `area`. Rendering and hit-testing
-/// both start here.
-struct Parts {
-    /// Title, questions, body, resume, footer.
-    rows: Vec<Rect>,
-    questions: Vec<BodyLine>,
-    body: Vec<BodyLine>,
-    recent: Vec<Line<'static>>,
-    resume: Option<Line<'static>>,
-    /// The body scroll, clamped.
+/// One window of the project screen.
+struct Window {
+    pane: Pane,
+    title: String,
+    lines: Vec<BodyLine>,
+    /// The box, borders included.
+    area: Rect,
+    /// Inside the borders.
+    inner: Rect,
+    /// This window's scroll, clamped.
     scroll: u16,
 }
 
-/// Rows the task list keeps before the recent panel may take any: its header and two tasks.
-const MIN_BODY: usize = 3;
-
-/// The recent events panel (header first) for the live plan: at most a third of the
-/// screen and never the task list's last `MIN_BODY` rows (`used` rows are taken by the
-/// title, questions, resume line and footer); nothing when no event fits.
-fn recent_lines(v: &ProjectView, area: Rect, used: usize) -> Vec<Line<'static>> {
-    let free = (area.height as usize).saturating_sub(used + MIN_BODY);
-    let room = (area.height as usize / 3).min(free);
-    if v.recent == 0 || is_past(v) || room < 2 {
-        return Vec::new();
-    }
-    let Some(plan) = v.board.plans.get(v.plan) else {
-        return Vec::new();
-    };
-    let events = recent::lines(plan, v.now, v.recent.min(room - 1), area.width as usize);
-    if events.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![Line::styled(fit("RECENT", area.width as usize), HEAD)];
-    out.extend(events);
-    out
+/// Everything the project screen shows, laid out for `area`. Rendering, hit-testing and
+/// selection all start here.
+struct Parts {
+    windows: Vec<Window>,
+    resume: Option<Line<'static>>,
+    /// The focused window: the view's focus when that window is on screen, else Tasks.
+    focus: Pane,
 }
+
+impl Parts {
+    fn window(&self, pane: Pane) -> Option<&Window> {
+        self.windows.iter().find(|w| w.pane == pane)
+    }
+}
+
+/// A window shorter than this (two border rows and one line) is not shown.
+const MIN_BOX: usize = 3;
+/// Rows the Tasks window keeps before the other windows may take any.
+const MIN_TASKS: usize = 4;
 
 fn parts(v: &ProjectView, area: Rect) -> Parts {
     let w = area.width as usize;
+    let h = area.height as usize;
     let resume = resume_line(v, w);
-    let questions = question_lines(v, w, area.height as usize / 2);
-    let used = 1 + questions.len() + usize::from(resume.is_some()) + 1;
-    let recent = recent_lines(v, area, used);
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(questions.len() as u16),
-        Constraint::Min(0),
-        Constraint::Length(recent.len() as u16),
-        Constraint::Length(u16::from(resume.is_some())),
-        Constraint::Length(1),
-    ])
-    .split(area)
-    .to_vec();
-    let body = body_lines(v, w);
-    let scroll = v.scroll.min(max_body_scroll(body.len(), rows[2].height));
+    // The title row, the resume line and the footer are outside the windows.
+    let avail = h.saturating_sub(2 + usize::from(resume.is_some()));
+    // A border and a space on each side.
+    let inner_w = w.saturating_sub(4);
+    let (tasks, hidden) = task_lines(v, inner_w);
+    let mut content = [
+        question_lines(v, inner_w),
+        tasks,
+        decision_lines(v, inner_w),
+        recent_lines(v, inner_w),
+    ];
+    let q_title = if is_past(v) {
+        format!(
+            "❓ Questions left open when this plan ended ({})",
+            content[0].len()
+        )
+    } else {
+        format!("❓ Open questions ({})", content[0].len())
+    };
+    let t_title = match (v.pending_only, hidden) {
+        (false, _) => "Tasks".to_string(),
+        (true, 0) => "Tasks (pending only)".to_string(),
+        (true, n) => format!("Tasks (pending only · {n} hidden)"),
+    };
+    let titles = [
+        q_title,
+        t_title,
+        format!("Decisions ({})", content[2].len()),
+        "Recent".to_string(),
+    ];
+    let want = |n: usize, cap: usize| {
+        if n == 0 {
+            0
+        } else {
+            (n + 2).min(cap.max(MIN_BOX))
+        }
+    };
+    let mut hs = [
+        want(content[0].len(), h / 4),
+        0,
+        want(content[2].len(), h / 5),
+        want(content[3].len(), h / 4),
+    ];
+    // Tasks keeps its minimum: Recent gives way first, then Decisions, then Questions.
+    for i in [3, 2, 0] {
+        let over = (hs.iter().sum::<usize>() + MIN_TASKS).saturating_sub(avail);
+        if over == 0 {
+            break;
+        }
+        hs[i] = hs[i].saturating_sub(over);
+        if hs[i] < MIN_BOX {
+            hs[i] = 0;
+        }
+    }
+    hs[1] = avail.saturating_sub(hs.iter().sum());
+    let mut y = area.y + 1;
+    let mut windows = Vec::new();
+    for (i, pane) in Pane::ALL.into_iter().enumerate() {
+        let lines = std::mem::take(&mut content[i]);
+        if hs[i] == 0 {
+            continue;
+        }
+        let r = Rect::new(area.x, y, area.width, hs[i] as u16);
+        y += hs[i] as u16;
+        let inner = r.inner(Margin::new(2, 1));
+        let scroll = v.scrolls[i].min(max_lines_scroll(lines.len(), inner.height));
+        windows.push(Window {
+            pane,
+            title: titles[i].clone(),
+            lines,
+            area: r,
+            inner,
+            scroll,
+        });
+    }
+    let focus = if windows.iter().any(|w| w.pane == v.focus) {
+        v.focus
+    } else {
+        Pane::Tasks
+    };
     Parts {
-        rows,
-        questions,
-        body,
-        recent,
+        windows,
         resume,
-        scroll,
+        focus,
     }
 }
 
-/// How far the body can scroll in `area`.
-pub fn max_scroll(v: &ProjectView, area: Rect) -> u16 {
-    let p = parts(v, area);
-    max_body_scroll(p.body.len(), p.rows[2].height)
+/// The windows on screen, top to bottom.
+fn panes(v: &ProjectView, area: Rect) -> Vec<Pane> {
+    parts(v, area).windows.iter().map(|w| w.pane).collect()
 }
 
-/// The selectable items on screen, in reading order (questions, then tasks).
-fn targets(v: &ProjectView, area: Rect) -> Vec<Target> {
+/// The window that has the focus on screen.
+fn focused(v: &ProjectView, area: Rect) -> Pane {
+    parts(v, area).focus
+}
+
+/// The selectable items of one window, in order.
+fn pane_targets(v: &ProjectView, area: Rect, pane: Pane) -> Vec<Target> {
+    parts(v, area)
+        .window(pane)
+        .map(|w| w.lines.iter().filter_map(|l| l.target).collect())
+        .unwrap_or_default()
+}
+
+/// Lines inside `pane`'s borders, and how far it can scroll; zeros when it is not shown.
+fn pane_size(v: &ProjectView, area: Rect, pane: Pane) -> (u16, u16) {
+    parts(v, area).window(pane).map_or((0, 0), |w| {
+        (
+            w.inner.height,
+            max_lines_scroll(w.lines.len(), w.inner.height),
+        )
+    })
+}
+
+/// What a left click at terminal cell (`x`, `y`) hits: the window, and the line's target
+/// when the click is on one.
+fn hit(v: &ProjectView, area: Rect, x: u16, y: u16) -> Option<(Pane, Option<Target>)> {
     let p = parts(v, area);
-    p.questions
+    let w = p
+        .windows
         .iter()
-        .chain(&p.body)
-        .filter_map(|l| l.target)
-        .collect()
+        .find(|w| w.area.contains(ratatui::layout::Position { x, y }))?;
+    let inside = w.inner.contains(ratatui::layout::Position { x, y });
+    let target = inside
+        .then(|| w.lines.get((w.scroll + y - w.inner.y) as usize)?.target)
+        .flatten();
+    Some((w.pane, target))
 }
 
-/// What a left click at terminal cell (`x`, `y`) hits; `None` for headers, decisions,
-/// blanks, the footer and anything outside the screen.
-fn target_at(v: &ProjectView, area: Rect, x: u16, y: u16) -> Option<Target> {
-    if area.width == 0 || area.height == 0 || x < area.x || x >= area.x + area.width {
-        return None;
-    }
+/// The scroll of `sel`'s window that keeps it visible, when that needs to change.
+fn follow_scroll(v: &ProjectView, area: Rect, sel: Target) -> Option<(Pane, u16)> {
     let p = parts(v, area);
-    let within = |r: Rect| (y >= r.y && y - r.y < r.height).then(|| (y - r.y) as usize);
-    if let Some(i) = within(p.rows[1]) {
-        return p.questions.get(i)?.target;
-    }
-    let i = within(p.rows[2])?;
-    p.body.get(p.scroll as usize + i)?.target
-}
-
-/// The body scroll that keeps the selected line visible, when it needs to change.
-fn follow_scroll(v: &ProjectView, area: Rect) -> Option<u16> {
-    let sel = v.selected?;
-    let p = parts(v, area);
-    let idx = p.body.iter().position(|l| l.target == Some(sel))?;
-    let h = p.rows[2].height as usize;
-    let top = p.scroll as usize;
+    let w = p.window(Pane::of(sel))?;
+    let idx = w.lines.iter().position(|l| l.target == Some(sel))?;
+    let h = w.inner.height as usize;
+    let top = w.scroll as usize;
     let new = if idx < top {
-        // The first task keeps its TASKS header in view.
-        if idx <= 1 { 0 } else { idx }
+        idx
     } else if h > 0 && idx >= top + h {
         idx + 1 - h
     } else {
         return None;
     };
-    Some(new.min(max_body_scroll(p.body.len(), p.rows[2].height) as usize) as u16)
+    Some((w.pane, new as u16))
 }
 
 /// The key hints for the bottom row: the richest variant that fits `w`, else the plainest
@@ -474,7 +579,7 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     };
     let mut c: Vec<String> = if past {
         vec![
-            format!("[enter] open  [tab] lists  [Esc] back  [t] timeline  {long}  [q] quit"),
+            format!("[tab] window  [enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {short}  [q] quit"),
             "[enter] open  [Esc] back  [t] timeline  [q] quit".into(),
@@ -482,9 +587,11 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     } else {
         vec![
             format!(
-                "[enter] open  [tab] lists  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
+                "[tab] window  [enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
-            format!("[enter] open  [tab] lists  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
+            format!(
+                "[tab] window  [enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"
+            ),
             format!("[enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past plans  [a] all  {short}  [q] quit"),
@@ -499,27 +606,58 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     fit(c.iter().find(|t| t.width() <= w).unwrap_or(&last), w)
 }
 
+fn render_window(f: &mut Frame, win: Window, focused: bool, selected: Option<Target>) {
+    let (border, border_style, title_style) = if focused {
+        (BorderType::Thick, Style::new(), HEAD)
+    } else {
+        (BorderType::Plain, DIM, Style::new())
+    };
+    let title = fit(&win.title, (win.area.width as usize).saturating_sub(4));
+    let block = Block::bordered()
+        .border_type(border)
+        .border_style(border_style)
+        .title(Line::styled(format!(" {title} "), title_style));
+    f.render_widget(block, win.area);
+    let n = win.lines.len();
+    let lines: Vec<Line> = win
+        .lines
+        .into_iter()
+        .map(|l| {
+            if l.target.is_some() && l.target == selected {
+                l.line
+                    .patch_style(Style::new().add_modifier(Modifier::REVERSED))
+            } else {
+                l.line
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).scroll((win.scroll, 0)), win.inner);
+    let h = win.inner.height;
+    if n > h as usize {
+        let max = max_lines_scroll(n, h) as usize;
+        let mut state = ScrollbarState::new(max + 1)
+            .position(win.scroll as usize)
+            .viewport_content_length(h as usize);
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some(if focused { "┃" } else { "│" }))
+            .thumb_symbol("█")
+            .style(border_style);
+        f.render_stateful_widget(bar, win.area.inner(Margin::new(0, 1)), &mut state);
+    }
+}
+
 pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width as usize;
     let Parts {
-        rows,
-        questions,
-        body,
-        recent,
+        windows,
         resume,
-        scroll,
+        focus,
     } = parts(v, area);
-    let shown = |l: BodyLine| {
-        if l.target.is_some() && l.target == v.selected {
-            l.line
-                .patch_style(Style::new().add_modifier(Modifier::REVERSED))
-        } else {
-            l.line
-        }
-    };
 
     let (done, total) = v
         .board
@@ -547,31 +685,44 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         }
         None => row(&title, &right, w, HEAD),
     };
-    f.render_widget(Paragraph::new(head), rows[0]);
+    let line_at = |y: u16| Rect::new(area.x, y, area.width, 1);
+    f.render_widget(Paragraph::new(head), line_at(area.y));
 
-    f.render_widget(
-        Paragraph::new(questions.into_iter().map(shown).collect::<Vec<_>>()),
-        rows[1],
-    );
-    f.render_widget(
-        Paragraph::new(body.into_iter().map(shown).collect::<Vec<_>>()).scroll((scroll, 0)),
-        rows[2],
-    );
-
-    f.render_widget(Paragraph::new(recent), rows[3]);
-    if let Some(r) = resume {
-        f.render_widget(Paragraph::new(r), rows[4]);
+    for win in windows {
+        let is_focus = win.pane == focus;
+        render_window(f, win, is_focus, v.selected);
     }
-    let footer = match v.notice {
-        Some(n) => fit(n, w),
-        None => footer_text(is_past(v), v.pending_only, w),
-    };
-    f.render_widget(Paragraph::new(Line::styled(footer, DIM)), rows[5]);
+
+    let bottom = area.y + area.height - 1;
+    if let Some(r) = resume
+        && area.height >= 3
+    {
+        f.render_widget(Paragraph::new(r), line_at(bottom - 1));
+    }
+    if area.height >= 2 {
+        let footer = match v.notice {
+            Some(n) => fit(n, w),
+            None => footer_text(is_past(v), v.pending_only, w),
+        };
+        f.render_widget(Paragraph::new(Line::styled(footer, DIM)), line_at(bottom));
+    }
 }
 
 fn log_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?))
+}
+
+/// Where an open task card came from: the screen and its windows, and the plan the card
+/// reads from (pinned, so a new plan does not switch it).
+#[derive(Clone, Copy)]
+struct CardFrom {
+    screen: Screen,
+    scrolls: [u16; 4],
+    focus: Pane,
+    selected: Option<Target>,
+    sel_index: usize,
+    plan: usize,
 }
 
 struct App {
@@ -582,7 +733,12 @@ struct App {
     delivery: HashMap<TaskId, Delivery>,
     cache: HashMap<String, bool>,
     git_repo: bool,
+    /// The timeline and card scroll.
     scroll: u16,
+    /// The project screen's window scrolls, by `Pane::index`.
+    scrolls: [u16; 4],
+    /// The project screen window keys act on.
+    focus: Pane,
     stamp: Option<(u64, std::time::SystemTime)>,
     last_delivery: Instant,
     last_poll: Instant,
@@ -591,7 +747,7 @@ struct App {
     cursor: usize,
     /// The selected line on the project and past-plan screens, by identity.
     selected: Option<Target>,
-    /// Where `selected` last sat in the target list, for the fallback after it vanishes.
+    /// Where `selected` last sat in its window, for the fallback after it vanishes.
     sel_index: usize,
     /// The terminal area last seen, for selection upkeep outside key and mouse events.
     area: Rect,
@@ -602,9 +758,8 @@ struct App {
     from_all: bool,
     /// One-line message shown in place of the footer.
     notice: Option<String>,
-    /// Where the open task card came from: screen, scroll, selection, selection index,
-    /// and the plan the card reads from (pinned, so a new plan does not switch it).
-    card_from: Option<(Screen, u16, Option<Target>, usize, usize)>,
+    /// Where the open task card came from, to go back to.
+    card_from: Option<CardFrom>,
     /// What the left button went down on: a click activates on release over the
     /// same line, so a drag (text selection) never sends a recall.
     pressed: Option<Target>,
@@ -629,6 +784,8 @@ impl App {
             cache: HashMap::new(),
             git_repo: false,
             scroll: 0,
+            scrolls: [0; 4],
+            focus: Pane::Tasks,
             stamp: None,
             last_delivery: Instant::now(),
             last_poll: Instant::now(),
@@ -799,7 +956,8 @@ impl App {
             // Delivery markers are only tracked for the current plan.
             git_repo: self.git_repo && current,
             now: clock::now().timestamp(),
-            scroll: self.scroll,
+            scrolls: self.scrolls,
+            focus: self.focus,
             home: registry::home(),
             selected: self.selected,
             notice: self.notice.as_deref(),
@@ -818,94 +976,145 @@ impl App {
     }
 
     /// Keep `selected` pointing at something that is on screen: the same item when it still
-    /// is, else the target now at its old position (the nearest one).
+    /// is, else the item now at its old position in the focused window (the nearest one).
+    /// The focus moves to Tasks when its window is gone.
     fn reconcile_selection(&mut self) {
-        let Some(sel) = self.selected else { return };
         let Some(v) = self.project_view() else { return };
-        let ts = targets(&v, self.area);
+        let focus = focused(&v, self.area);
+        let Some(sel) = self.selected else {
+            self.focus = focus;
+            return;
+        };
+        let pane = Pane::of(sel);
+        let ts = pane_targets(&v, self.area, pane);
         match ts.iter().position(|t| *t == sel) {
-            Some(i) => self.sel_index = i,
+            Some(i) => {
+                self.sel_index = i;
+                self.focus = pane;
+            }
             None => {
+                let ts = if pane == focus {
+                    ts
+                } else {
+                    pane_targets(&v, self.area, focus)
+                };
                 let i = self.sel_index.min(ts.len().saturating_sub(1));
                 self.selected = ts.get(i).copied();
                 self.sel_index = i;
+                self.focus = focus;
             }
         }
     }
 
+    /// Select `t` and focus its window.
     fn select(&mut self, t: Target) {
         self.selected = Some(t);
+        self.focus = Pane::of(t);
         if let Some(v) = self.project_view()
-            && let Some(i) = targets(&v, self.area).iter().position(|x| *x == t)
+            && let Some(i) = pane_targets(&v, self.area, self.focus)
+                .iter()
+                .position(|x| *x == t)
         {
             self.sel_index = i;
         }
     }
 
-    /// Move the selection `delta` targets, stopping at the ends, and scroll to keep it visible.
-    /// Past the last target it still scrolls, so decisions below the tasks can be read.
+    /// Scroll `pane` so the selection stays visible.
+    fn follow(&mut self) {
+        if let (Some(v), Some(sel)) = (self.project_view(), self.selected)
+            && let Some((pane, s)) = follow_scroll(&v, self.area, sel)
+        {
+            self.scrolls[pane.index()] = s;
+        }
+    }
+
+    /// Move the selection `delta` lines inside the focused window, stopping at its ends, and
+    /// scroll to keep it visible. From no selection, the first line in view is selected.
     fn move_selection(&mut self, delta: i32) {
         let Some(v) = self.project_view() else { return };
-        let ts = targets(&v, self.area);
-        let max = max_scroll(&v, self.area);
+        let pane = focused(&v, self.area);
+        let ts = pane_targets(&v, self.area, pane);
+        let (_, max) = pane_size(&v, self.area, pane);
+        let i = pane.index();
         if ts.is_empty() {
-            self.scroll = if delta > 0 {
-                (self.scroll + 1).min(max)
-            } else {
-                self.scroll.saturating_sub(1)
-            };
+            let s = self.scrolls[i] as i64 + delta as i64;
+            self.scrolls[i] = s.clamp(0, max as i64) as u16;
             return;
         }
         let cur = self
             .selected
-            .and_then(|s| ts.iter().position(|t| *t == s))
-            .or(self.selected.map(|_| self.sel_index.min(ts.len() - 1)));
+            .filter(|s| Pane::of(*s) == pane)
+            .and_then(|s| ts.iter().position(|t| *t == s));
         let new = match cur {
-            None => 0,
-            Some(i) => (i as i64 + delta as i64).clamp(0, ts.len() as i64 - 1) as usize,
+            None => (self.scrolls[i] as usize).min(ts.len() - 1),
+            Some(c) => (c as i64 + delta as i64).clamp(0, ts.len() as i64 - 1) as usize,
         };
-        let at_end = cur == Some(new);
         self.selected = Some(ts[new]);
         self.sel_index = new;
-        if at_end && delta > 0 {
-            self.scroll = (self.scroll + 1).min(max);
-        } else if at_end && new == 0 {
-            self.scroll = 0;
-        } else if let Some(v) = self.project_view()
-            && let Some(s) = follow_scroll(&v, self.area)
-        {
-            self.scroll = s;
-        }
+        self.focus = pane;
+        self.follow();
     }
 
-    /// Tab: select the first item of the other list (open questions and tasks), or of the
-    /// only list there is, and scroll it into view.
-    fn jump_list(&mut self) {
+    /// The focused window's page: its height inside the borders, at least one line.
+    fn page(&self) -> i32 {
+        self.project_view().map_or(1, |v| {
+            let pane = focused(&v, self.area);
+            pane_size(&v, self.area, pane).0.max(1) as i32
+        })
+    }
+
+    /// Tab (`dir` 1) or Shift-Tab (-1): focus the next or previous window on screen and
+    /// select its first line in view.
+    fn cycle_focus(&mut self, dir: i32) {
         self.reconcile_selection();
         let Some(v) = self.project_view() else { return };
-        let ts = targets(&v, self.area);
-        let first_q = ts.iter().position(|t| matches!(t, Target::Question(_)));
-        let first_t = ts.iter().position(|t| matches!(t, Target::Task(_)));
-        let want = match self.selected {
-            Some(Target::Question(_)) => first_t.or(first_q),
-            Some(Target::Task(_)) => first_q.or(first_t),
-            None => first_q.or(first_t),
-        };
-        let Some(i) = want else { return };
-        self.selected = Some(ts[i]);
-        self.sel_index = i;
-        if let Some(v) = self.project_view()
-            && let Some(s) = follow_scroll(&v, self.area)
-        {
-            self.scroll = s;
+        let ps = panes(&v, self.area);
+        if ps.is_empty() {
+            return;
         }
+        let cur = focused(&v, self.area);
+        let at = ps.iter().position(|p| *p == cur).unwrap_or(0) as i32;
+        let pane = ps[(at + dir).rem_euclid(ps.len() as i32) as usize];
+        let ts = pane_targets(&v, self.area, pane);
+        let first = (self.scrolls[pane.index()] as usize).min(ts.len().saturating_sub(1));
+        self.focus = pane;
+        self.selected = ts.get(first).copied();
+        self.sel_index = first;
     }
 
     /// Enter or click on a selected line.
     fn activate(&mut self, t: Target) {
+        let plan = match self.screen {
+            Screen::PastPlan(i) => i,
+            _ => self.last_plan(),
+        };
+        let Some(p) = self.board.plans.get(plan) else {
+            return;
+        };
         match t {
             Target::Question(q) => self.recall(q),
             Target::Task(id) => self.open_task(id),
+            Target::Decision(d) => {
+                match p.decisions.iter().find(|x| x.d == d).and_then(|x| x.task) {
+                    Some(id) => self.open_task(id),
+                    None => self.notice = Some(format!("{d} is not about a task")),
+                }
+            }
+            Target::Event(i) => {
+                let task = p
+                    .timeline
+                    .get(i)
+                    .and_then(|it| it.event.as_ref())
+                    .and_then(|ev| {
+                        card::event_task(ev).or_else(|| {
+                            card::event_question(ev).and_then(|q| p.questions.get(&q)?.task)
+                        })
+                    });
+                match task {
+                    Some(id) => self.open_task(id),
+                    None => self.notice = Some("this event is not about a task".to_string()),
+                }
+            }
         }
     }
 
@@ -918,25 +1127,38 @@ impl App {
             Screen::PastPlan(i) => i,
             _ => self.last_plan(),
         };
-        self.card_from = Some((
-            self.screen,
-            self.scroll,
-            self.selected,
-            self.sel_index,
+        if self
+            .board
+            .plans
+            .get(plan)
+            .and_then(|p| p.task(id))
+            .is_none()
+        {
+            self.notice = Some(format!("task {id} was deleted"));
+            return;
+        }
+        self.card_from = Some(CardFrom {
+            screen: self.screen,
+            scrolls: self.scrolls,
+            focus: self.focus,
+            selected: self.selected,
+            sel_index: self.sel_index,
             plan,
-        ));
+        });
         self.screen = Screen::Card(id);
         self.scroll = 0;
     }
 
-    /// Leave the card: same screen, scroll and selection as before.
+    /// Leave the card: same screen, windows, scrolls and selection as before.
     fn close_card(&mut self) {
         match self.card_from.take() {
-            Some((screen, scroll, selected, idx, _)) => {
-                self.screen = screen;
-                self.scroll = scroll;
-                self.selected = selected;
-                self.sel_index = idx;
+            Some(c) => {
+                self.screen = c.screen;
+                self.scrolls = c.scrolls;
+                self.focus = c.focus;
+                self.selected = c.selected;
+                self.sel_index = c.sel_index;
+                self.scroll = 0;
                 self.reconcile_selection();
             }
             None => self.go(Screen::Project),
@@ -945,7 +1167,7 @@ impl App {
 
     /// The plan the open card reads from.
     fn card_plan(&self) -> Option<&Plan> {
-        let i = self.card_from.map_or(self.last_plan(), |c| c.4);
+        let i = self.card_from.as_ref().map_or(self.last_plan(), |c| c.plan);
         self.board.plans.get(i)
     }
 
@@ -978,7 +1200,24 @@ impl App {
     fn mouse(&mut self, m: MouseEvent, area: Rect) {
         self.area = area;
         let wheel = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let over = self
+            .project_view()
+            .and_then(|v| hit(&v, area, m.column, m.row));
         match m.kind {
+            // On the project screens the wheel scrolls the window under the pointer.
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) =>
+            {
+                let Some((pane, _)) = over else { return };
+                let Some(v) = self.project_view() else { return };
+                let (_, max) = pane_size(&v, area, pane);
+                let s = &mut self.scrolls[pane.index()];
+                *s = if m.kind == MouseEventKind::ScrollDown {
+                    (*s + 1).min(max)
+                } else {
+                    s.saturating_sub(1)
+                };
+            }
             MouseEventKind::ScrollDown => {
                 self.key(wheel(KeyCode::Char('j')), area);
             }
@@ -987,19 +1226,18 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
-                self.pressed = self
-                    .project_view()
-                    .and_then(|v| target_at(&v, area, m.column, m.row));
-                if let Some(t) = self.pressed {
-                    self.select(t);
+                self.pressed = None;
+                if let Some((pane, target)) = over {
+                    self.focus = pane;
+                    self.pressed = target;
+                    if let Some(t) = target {
+                        self.select(t);
+                    }
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let pressed = self.pressed.take();
-                let hit = self
-                    .project_view()
-                    .and_then(|v| target_at(&v, area, m.column, m.row));
-                if let (Some(t), Some(p)) = (hit, pressed)
+                if let (Some((_, Some(t))), Some(p)) = (over, pressed)
                     && t == p
                 {
                     self.activate(t);
@@ -1056,6 +1294,8 @@ impl App {
     fn go(&mut self, screen: Screen) {
         self.screen = screen;
         self.scroll = 0;
+        self.scrolls = [0; 4];
+        self.focus = Pane::Tasks;
         self.selected = None;
         self.sel_index = 0;
     }
@@ -1071,8 +1311,7 @@ impl App {
             return self.key_all(k);
         }
         let max = match self.screen {
-            Screen::Project => max_scroll(&self.view(self.last_plan()), area),
-            Screen::PastPlan(i) => max_scroll(&self.view(i), area),
+            Screen::Project | Screen::PastPlan(_) => 0,
             Screen::Timeline(i) => self
                 .board
                 .plans
@@ -1085,6 +1324,9 @@ impl App {
         };
         let down = matches!(k.code, KeyCode::Char('j') | KeyCode::Down);
         let up = matches!(k.code, KeyCode::Char('k') | KeyCode::Up);
+        let lists = matches!(self.screen, Screen::Project | Screen::PastPlan(_));
+        // The card and timeline page by their visible height (title and footer rows aside).
+        let page = area.height.saturating_sub(4).max(1);
         match k.code {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
@@ -1105,9 +1347,20 @@ impl App {
                     self.cursor.saturating_sub(1)
                 };
             }
-            _ if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) && (down || up) => {
+            _ if lists && (down || up) => {
                 self.reconcile_selection();
                 self.move_selection(if down { 1 } else { -1 });
+            }
+            KeyCode::PageDown | KeyCode::PageUp if lists => {
+                self.reconcile_selection();
+                let p = self.page();
+                self.move_selection(if k.code == KeyCode::PageDown { p } else { -p });
+            }
+            KeyCode::PageDown if matches!(self.screen, Screen::Card(_) | Screen::Timeline(_)) => {
+                self.scroll = (self.scroll + page).min(max);
+            }
+            KeyCode::PageUp if matches!(self.screen, Screen::Card(_) | Screen::Timeline(_)) => {
+                self.scroll = self.scroll.saturating_sub(page);
             }
             KeyCode::Enter if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
                 self.reconcile_selection();
@@ -1115,12 +1368,8 @@ impl App {
                     self.activate(t);
                 }
             }
-            // With two lists, both directions land on the other one.
-            KeyCode::Tab | KeyCode::BackTab
-                if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) =>
-            {
-                self.jump_list();
-            }
+            KeyCode::Tab if lists => self.cycle_focus(1),
+            KeyCode::BackTab if lists => self.cycle_focus(-1),
             KeyCode::Enter if self.screen == Screen::Plans => {
                 let i = self.cursor.min(self.last_plan());
                 // The current plan opens as the live project screen.
@@ -1148,9 +1397,7 @@ impl App {
             KeyCode::Char('h') if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
                 self.pending_only = !self.pending_only;
                 self.reconcile_selection();
-                if let Some(v) = self.project_view() {
-                    self.scroll = self.scroll.min(max_scroll(&v, area));
-                }
+                self.follow();
             }
             _ => {}
         }
@@ -1308,7 +1555,8 @@ pub(crate) mod tests {
             delivery: &delivery,
             git_repo,
             now: "2026-12-10T15:12:03Z".parse().unwrap(),
-            scroll,
+            scrolls: [0, scroll, 0, 0],
+            focus: Pane::Tasks,
             home: None,
             selected: None,
             notice: None,
@@ -1318,6 +1566,11 @@ pub(crate) mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render_project(f, f.area(), &v)).unwrap();
         lines(t.backend().buffer())
+    }
+
+    /// A screen line without its window's borders and padding.
+    fn bare(s: &str) -> &str {
+        s.trim_matches(|c| "┃│ ".contains(c))
     }
 
     fn find<'a>(l: &'a [String], needle: &str) -> &'a String {
@@ -1344,7 +1597,7 @@ pub(crate) mod tests {
         let l = draw(&ago_log(), 60, 24, false);
         for (n, word) in [("Alpha", "2d ago"), ("Beta", "2d ago"), ("Gamma", "2d ago")] {
             let r = find(&l, n);
-            assert!(r.ends_with(word), "{r}");
+            assert!(bare(r).ends_with(word), "{r}");
         }
         for n in ["Delta", "Eps", "Zeta", "Eta"] {
             assert!(!find(&l, n).contains("ago"), "{}", find(&l, n));
@@ -1354,8 +1607,8 @@ pub(crate) mod tests {
     #[test]
     fn age_is_dropped_before_the_title_is_cut() {
         let log = ago_log();
-        // "  ✅ 1 Alpha done" is 17 cells wide; with " 2d ago" it needs 24.
-        for w in 17..40u16 {
+        // "┃ ✅ 1 Alpha done ┃" is 19 cells wide; with " 2d ago" it needs 26.
+        for w in 19..42u16 {
             let l = draw(&log, w, 24, false);
             for s in &l {
                 assert!(s.width() <= w as usize, "{w}: {s}");
@@ -1364,18 +1617,18 @@ pub(crate) mod tests {
             if r.contains("ago") {
                 assert!(r.contains("Alpha done"), "{w}: {r}");
             }
-            if w < 24 {
+            if w < 26 {
                 assert!(!r.contains("ago"), "{w}: {r}");
             }
         }
-        assert!(find(&draw(&log, 24, 24, false), "Alpha").ends_with("2d ago"));
+        assert!(bare(find(&draw(&log, 26, 24, false), "Alpha")).ends_with("2d ago"));
     }
 
     #[test]
     fn project_screen_shows_questions_first_and_tree() {
         let l = draw(LOG, 80, 24, true);
         let pos = |n: &str| l.iter().position(|s| s.contains(n)).unwrap();
-        assert!(pos("OPEN QUESTIONS") < pos("TASKS"), "{l:#?}");
+        assert!(pos("Open questions") < pos(" Tasks "), "{l:#?}");
         let q = find(&l, "Q5");
         assert!(q.contains("Keep old saves?"), "{q}");
         assert!(find(&l, "9.2").contains("ready to resume"));
@@ -1410,7 +1663,7 @@ pub(crate) mod tests {
         );
         let l = draw(&log, 40, 12, true);
         assert!(l.iter().all(|s| s.width() <= 40), "{l:#?}");
-        assert!(find(&l, "⬜ 1").ends_with('…'), "{l:#?}");
+        assert!(find(&l, "⬜ 1").contains('…'), "{l:#?}");
     }
 
     fn many_tasks_log(n: usize) -> String {
@@ -1438,24 +1691,25 @@ pub(crate) mod tests {
             delivery: &delivery,
             git_repo: true,
             now: "2026-12-10T15:12:03Z".parse().unwrap(),
-            scroll: 0,
+            scrolls: [0; 4],
+            focus: Pane::Tasks,
             home: None,
             selected: None,
             notice: None,
             pending_only: false,
             recent: 0,
         };
-        let max = max_scroll(&v, Rect::new(0, 0, 60, 14));
+        let max = pane_size(&v, Rect::new(0, 0, 60, 14), Pane::Tasks).1;
         assert!(max > 0);
         let l = draw_scroll(&log, 60, 14, true, max);
-        assert!(l.iter().any(|s| s.contains("OPEN QUESTIONS")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("Open questions (1)")), "{l:#?}");
         assert!(l.iter().any(|s| s.contains("Pinned question?")), "{l:#?}");
         assert!(l.iter().any(|s| s.contains("task number 30")), "{l:#?}");
         assert!(!l.iter().any(|s| s.contains("task number 1 ")), "{l:#?}");
     }
 
     #[test]
-    fn many_open_questions_are_capped_with_more_row() {
+    fn many_open_questions_scroll_in_their_window() {
         let mut log = String::from("# estado log v1\n2026-12-10T15:00:00+00:00 NEW_TASK 1 \"A\"\n");
         for q in 1..=10 {
             log.push_str(&format!(
@@ -1463,8 +1717,14 @@ pub(crate) mod tests {
             ));
         }
         let l = draw(&log, 60, 12, false);
-        assert!(l.iter().any(|s| s.contains("… 6 more")), "{l:#?}");
-        assert!(l.iter().any(|s| s.contains("TASKS")), "{l:#?}");
+        // A quarter of 12 rows: the box shows one question and scrolls; Tasks keeps the rest.
+        assert!(
+            l.iter().any(|s| s.contains("Open questions (10)")),
+            "{l:#?}"
+        );
+        assert!(l.iter().any(|s| s.contains("question 1")), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains("question 2")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains(" Tasks ")), "{l:#?}");
     }
 
     #[test]
@@ -1476,7 +1736,7 @@ pub(crate) mod tests {
         let l = draw(&log, 50, 10, false);
         let r = find(&l, "A rather");
         assert!(r.width() <= 50, "{r}");
-        assert!(r.contains("waiting") && r.ends_with('…'), "{r}");
+        assert!(r.contains("waiting") && bare(r).ends_with('…'), "{r}");
     }
 
     #[test]
@@ -1614,7 +1874,7 @@ pub(crate) mod tests {
         );
         assert!(
             l.iter()
-                .any(|s| s.contains("QUESTIONS LEFT OPEN WHEN THIS PLAN ENDED")),
+                .any(|s| s.contains("Questions left open when this plan ended")),
             "{l:#?}"
         );
         assert!(!l.iter().any(|s| s.contains("❓ OPEN QUESTIONS")), "{l:#?}");
@@ -1875,42 +2135,53 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn jk_visit_targets_only_and_stop_at_ends() {
+    fn jk_move_inside_the_focused_window_and_stop_at_its_ends() {
         let (_d, mut app) = app_with(SEL_LOG);
-        assert_eq!(app.selected, None);
+        assert_eq!((app.selected, app.focus), (None, Pane::Tasks));
         let mut seen = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..4 {
             press(&mut app, KeyCode::Char('j'));
             seen.push(app.selected.unwrap());
         }
-        assert_eq!(seen, [q(1), q(2), task(1), task(2), task(2), task(2)]);
+        assert_eq!(
+            seen,
+            [task(1), task(2), task(2), task(2)],
+            "Tasks has the focus"
+        );
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.selected, Some(q(1)));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.selected, Some(q(2)), "stops at the window's last line");
         for _ in 0..8 {
             press(&mut app, KeyCode::Up);
         }
-        assert_eq!(app.selected, Some(q(1)), "stops at the first target");
+        assert_eq!(app.selected, Some(q(1)), "stops at the first line");
     }
 
     #[test]
     fn scroll_follows_selection() {
         let (_d, mut app) = app_with(&many_tasks_log(30));
-        assert_eq!(app.scroll, 0);
+        let tasks = Pane::Tasks.index();
+        assert_eq!(app.scrolls[tasks], 0);
         for _ in 0..25 {
             press(&mut app, KeyCode::Char('j'));
         }
-        assert!(app.scroll > 0);
+        assert!(app.scrolls[tasks] > 0);
         let l = screen_lines(&app);
-        assert!(l.iter().any(|s| s.contains("task number 24")), "{l:#?}");
+        assert!(l.iter().any(|s| s.contains("task number 25")), "{l:#?}");
         for _ in 0..30 {
             press(&mut app, KeyCode::Char('k'));
         }
-        assert_eq!(app.scroll, 0);
-        assert_eq!(app.selected, Some(q(1)));
+        assert_eq!(app.scrolls[tasks], 0);
+        assert_eq!(app.selected, Some(task(1)));
     }
 
     #[test]
     fn selected_line_is_highlighted() {
         let (_d, mut app) = app_with(SEL_LOG);
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
         let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let y = row_of(&app, "Keep it?");
@@ -1970,45 +2241,104 @@ pub(crate) mod tests {
     #[test]
     fn click_activates_question_and_ignores_other_lines() {
         let (d, mut app) = app_with(SEL_LOG);
-        for needle in [
-            "OPEN QUESTIONS",
-            "TASKS",
-            "DECISIONS",
-            "chose beta",
-            "[enter]",
-        ] {
-            let y = row_of(&app, needle);
-            click(&mut app, 4, y);
-            assert_eq!(app.selected, None, "{needle}");
-        }
-        let blank = screen_lines(&app)
+        let empty = screen_lines(&app)
             .iter()
-            .position(|s| s.is_empty())
-            .unwrap() as u16;
-        click(&mut app, 4, blank);
-        click(&mut app, 4, 19);
+            .position(|s| s.starts_with('┃') && bare(s).is_empty())
+            .expect("an empty row in the Tasks window") as u16;
+        // Window borders, an empty row, the footer and points off the screen select nothing.
+        for y in [
+            row_of(&app, "Open questions"),
+            row_of(&app, " Tasks "),
+            empty,
+            row_of(&app, "[enter]"),
+        ] {
+            click(&mut app, 4, y);
+            assert_eq!(app.selected, None, "row {y}");
+        }
         click(&mut app, 200, 3);
         click(&mut app, 4, 500);
         assert_eq!((app.selected, recalled(&d)), (None, 0));
+        assert_eq!(app.screen, Screen::Project);
         let y = row_of(&app, "Keep it?");
         click(&mut app, 4, y);
-        assert_eq!(app.selected, Some(q(1)));
+        assert_eq!((app.selected, app.focus), (Some(q(1)), Pane::Questions));
         assert_eq!(recalled(&d), 1);
         assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
-        // A click on a task selects it and writes nothing.
+        // A click on a task selects it, focuses Tasks and opens the card; it writes nothing.
         let y = row_of(&app, "beta");
         click(&mut app, 4, y);
         assert_eq!((app.selected, recalled(&d)), (Some(task(2)), 1));
+        assert_eq!(app.screen, Screen::Card(TaskId::top(2)));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Pane::Tasks);
     }
 
     #[test]
-    fn wheel_moves_selection() {
-        let (_d, mut app) = app_with(SEL_LOG);
+    fn a_decision_or_a_recent_event_opens_its_task() {
+        let (d, mut app) = app_with(SEL_LOG);
+        app.recent = 5;
+        let before = log_text(&d);
+        let y = row_of(&app, "D1  chose beta");
+        click(&mut app, 4, y);
+        assert_eq!(
+            app.screen,
+            Screen::Card(TaskId::top(2)),
+            "D1 is about task 2"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            (app.selected, app.focus),
+            (Some(Target::Decision(DId(1))), Pane::Decisions)
+        );
+        // In Recent, the newest event first: the decision about task 2.
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Pane::Recent);
+        assert_eq!(app.selected, Some(Target::Event(4)));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.screen,
+            Screen::Card(TaskId::top(1)),
+            "Q1 was asked about task 1"
+        );
+        assert_eq!(log_text(&d), before, "opening cards writes nothing");
+        // A decision with no task says so.
+        let (_d2, mut app) = app_with(&format!("{SEL_LOG}{T}5+00:00 DECISION D2 \"general\"\n"));
+        let y = row_of(&app, "D2  general");
+        click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Project);
+        assert_eq!(app.notice.as_deref(), Some("D2 is not about a task"));
+    }
+
+    #[test]
+    fn page_keys_move_a_window_height() {
+        let (_d, mut app) = app_with(&many_tasks_log(30));
+        press(&mut app, KeyCode::Char('j'));
+        // 20 rows: the question's window takes 3, Tasks the other 15 (13 inside its borders).
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected, Some(task(14)));
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected, Some(task(30)), "stops at the last line");
+        let l = screen_lines(&app);
+        assert!(l.iter().any(|s| s.contains("task number 30")), "{l:#?}");
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, Some(task(17)));
+    }
+
+    #[test]
+    fn wheel_scrolls_the_window_under_the_pointer() {
+        let (_d, mut app) = app_with(&many_tasks_log(30));
+        // Row 5 is inside the Tasks window (the question's window is rows 1-3).
         wheel(&mut app, MouseEventKind::ScrollDown);
         wheel(&mut app, MouseEventKind::ScrollDown);
-        assert_eq!(app.selected, Some(q(2)));
+        assert_eq!(app.scrolls[Pane::Tasks.index()], 2);
+        assert_eq!(app.selected, None, "the wheel only scrolls");
         wheel(&mut app, MouseEventKind::ScrollUp);
-        assert_eq!(app.selected, Some(q(1)));
+        assert_eq!(app.scrolls[Pane::Tasks.index()], 1);
+        let l = screen_lines(&app);
+        assert!(l[5].contains("task number 2 "), "{l:#?}");
     }
 
     #[test]
@@ -2032,12 +2362,23 @@ pub(crate) mod tests {
     #[test]
     fn vanished_selection_falls_back_to_nearest() {
         let (d, mut app) = app_with(SEL_LOG);
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected, Some(q(2)));
         append(&d, &format!("{T}5+00:00 QUESTION_ANSWERED Q2 \"no\"\n"));
         app.poll_log();
-        assert_eq!(app.selected, Some(task(1)), "the target now at its place");
+        assert_eq!(
+            app.selected,
+            Some(q(1)),
+            "the nearest line in the same window"
+        );
+        append(&d, &format!("{T}5+00:00 QUESTION_ANSWERED Q1 \"yes\"\n"));
+        app.poll_log();
+        assert_eq!(
+            (app.selected, app.focus),
+            (Some(task(1)), Pane::Tasks),
+            "the Questions window is gone: Tasks takes the focus"
+        );
         // Everything gone: nothing selected, nothing panics.
         append(&d, &format!("{T}6+00:00 CLEAN_TASKS \"fresh\"\n"));
         app.poll_log();
@@ -2049,7 +2390,7 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_open_question_writes_one_recall() {
         let (d, mut app) = app_with(SEL_LOG);
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::Enter);
         assert_eq!(recalled(&d), 1);
         assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
@@ -2072,7 +2413,7 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_question_answered_meanwhile_writes_nothing() {
         let (d, mut app) = app_with(SEL_LOG);
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
         append(&d, &format!("{T}5+00:00 QUESTION_ANSWERED Q1 \"yes\"\n"));
         let before = log_text(&d);
         // The viewer has not reloaded yet: its screen still shows Q1 open.
@@ -2091,7 +2432,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('k'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::PastPlan(0));
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
         assert_eq!(app.selected, Some(q(1)));
         let before = log_text(&d);
         press(&mut app, KeyCode::Enter);
@@ -2107,10 +2448,8 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_task_opens_card_and_esc_returns_with_selection_and_scroll() {
         let (d, mut app) = app_with(SEL_LOG);
-        for _ in 0..3 {
-            press(&mut app, KeyCode::Char('j'));
-        }
-        app.scroll = 2;
+        press(&mut app, KeyCode::Char('j'));
+        app.scrolls[Pane::Decisions.index()] = 2;
         let before = log_text(&d);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
@@ -2120,7 +2459,12 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::Project);
-        assert_eq!((app.selected, app.scroll), (Some(task(1)), 2));
+        assert_eq!(app.selected, Some(task(1)));
+        assert_eq!(
+            app.scrolls[Pane::Decisions.index()],
+            2,
+            "window scrolls come back"
+        );
         assert_eq!(log_text(&d), before);
         // A click on a task opens it too.
         app.scroll = 0;
@@ -2147,33 +2491,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recent_panel_shows_latest_events_above_the_footer() {
-        let (d, mut app) = app_with(SEL_LOG);
+    fn recent_window_lists_latest_events_newest_first() {
+        let (_d, mut app) = app_with(SEL_LOG);
         let l = screen_lines(&app);
-        assert!(!l.iter().any(|s| s.starts_with("RECENT")), "{l:#?}");
+        assert!(
+            !l.iter().any(|s| s.contains(" Recent ")),
+            "off with --recent 0: {l:#?}"
+        );
         app.recent = 3;
         let l = screen_lines(&app);
-        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
-        assert_eq!(h, l.len() - 5, "header, 3 events, footer: {l:#?}");
+        let h = l
+            .iter()
+            .position(|s| s.contains(" Recent "))
+            .expect("Recent window");
         assert!(l[h + 1].contains("2  decided D1: chose beta"), "{l:#?}");
         assert!(l[h + 2].contains("2  asked Q2: Drop it?"), "{l:#?}");
         assert!(l[h + 3].contains("1  asked Q1: Keep it?"), "{l:#?}");
         assert!(l[h + 1].contains(" ago "), "{l:#?}");
+        assert!(l[h + 4].starts_with('└'), "{l:#?}");
         assert!(l.last().unwrap().contains("[q] quit"), "{l:#?}");
-        // The panel is not clickable.
-        let before = log_text(&d);
-        let sel = app.selected;
-        click(&mut app, 12, h as u16 + 2);
-        assert_eq!((app.screen, app.selected), (Screen::Project, sel));
-        assert_eq!(log_text(&d), before);
     }
 
     #[test]
-    fn recent_panel_is_only_on_the_live_plan() {
+    fn recent_window_is_only_on_the_live_plan() {
         let (_d, mut app) = app_with(TWO_PLANS);
         app.recent = 10;
         let l = screen_lines(&app);
-        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
+        let h = l
+            .iter()
+            .position(|s| s.contains(" Recent "))
+            .expect("Recent window");
         assert!(l[h + 1].contains("2  created"), "{l:#?}");
         assert!(!l.iter().any(|s| s.contains("oldtask")), "{l:#?}");
         press(&mut app, KeyCode::Char('p'));
@@ -2181,11 +2528,11 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::PastPlan(0));
         let l = screen_lines(&app);
-        assert!(!l.iter().any(|s| s == "RECENT"), "{l:#?}");
+        assert!(!l.iter().any(|s| s.contains(" Recent ")), "{l:#?}");
     }
 
     #[test]
-    fn recent_panel_takes_at_most_a_third_of_the_screen() {
+    fn recent_window_takes_at_most_a_quarter_and_scrolls() {
         let mut log = String::from("# estado log v1\n");
         for i in 1..=14 {
             log.push_str(&format!(
@@ -2195,25 +2542,29 @@ pub(crate) mod tests {
         let (_d, mut app) = app_with(&log);
         app.recent = 10;
         let l = screen_lines(&app);
-        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
-        // 20 rows: a third is 6, the header and 5 events.
-        assert_eq!(l.len() - 1 - h, 6, "{l:#?}");
+        let h = l
+            .iter()
+            .position(|s| s.contains(" Recent "))
+            .expect("Recent window");
+        // 20 rows: a quarter is 5, the borders and 3 events.
+        assert_eq!(l.len() - 1 - h, 5, "{l:#?}");
         assert!(l[h + 1].contains("14  created"), "{l:#?}");
-        assert!(l[h + 5].contains("10  created"), "{l:#?}");
-        // The task list keeps the rest and still scrolls to its last task.
-        for _ in 0..20 {
+        assert!(l[h + 3].contains("12  created"), "{l:#?}");
+        // Focused, it scrolls inside its window.
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Pane::Recent);
+        for _ in 0..5 {
             press(&mut app, KeyCode::Char('j'));
         }
         let l = screen_lines(&app);
-        let last = l
-            .iter()
-            .position(|s| s.contains("task14"))
-            .expect("task14 in view");
-        assert!(last < h, "{l:#?}");
+        assert!(l[h + 3].contains("9  created"), "{l:#?}");
+        // The task list kept the rest.
+        let t = l.iter().position(|s| s.contains(" Tasks ")).unwrap();
+        assert_eq!(h - t, 13, "{l:#?}");
     }
 
     #[test]
-    fn recent_panel_leaves_the_task_list_room_under_many_questions() {
+    fn small_screens_keep_room_for_the_tasks() {
         let mut log = String::from("# estado log v1\n");
         for i in 1..=14 {
             log.push_str(&format!(
@@ -2227,17 +2578,14 @@ pub(crate) mod tests {
         }
         let (_d, mut app) = app_with(&log);
         app.recent = 10;
-        let l = screen_lines(&app);
-        let tasks = l
-            .iter()
-            .position(|s| s.starts_with("TASKS"))
-            .expect("TASKS");
-        let h = l.iter().position(|s| s == "RECENT").expect("RECENT header");
-        // 20 rows: title, 10 question rows, then the task list keeps 3 rows (its header
-        // and two tasks) and the panel gets the 5 rows before the footer.
-        assert_eq!(h - tasks, 3, "{l:#?}");
-        assert!(l[tasks + 1].contains("task1"), "{l:#?}");
-        assert_eq!(l.len() - 1 - h, 5, "{l:#?}");
+        for h in [6u16, 8, 10, 12, 14] {
+            let mut t = Terminal::new(TestBackend::new(60, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let l = lines(t.backend().buffer());
+            let top = l.iter().position(|s| s.contains(" Tasks ")).expect("Tasks");
+            assert!(l[top + 1].contains("task1"), "{h}: {l:#?}");
+            assert!(l[top + 2].contains("task2") || h < 8, "{h}: {l:#?}");
+        }
     }
 
     #[test]
@@ -2266,27 +2614,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tab_jumps_between_the_question_and_task_lists() {
+    fn tab_moves_through_the_windows_and_back() {
         let (d, mut app) = app_with(SEL_LOG);
+        app.recent = 5;
         let before = log_text(&d);
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.selected, Some(q(1)), "from nothing: the first list");
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.selected, Some(task(1)));
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.selected, Some(task(2)));
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.selected, Some(q(1)), "back to the top of the questions");
-        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.focus, Pane::Tasks);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+            seen.push((app.focus, app.selected));
+        }
+        assert_eq!(
+            seen,
+            [
+                (Pane::Decisions, Some(Target::Decision(DId(1)))),
+                (Pane::Recent, Some(Target::Event(4))),
+                (Pane::Questions, Some(q(1))),
+                (Pane::Tasks, Some(task(1))),
+            ]
+        );
         press(&mut app, KeyCode::BackTab);
-        assert_eq!(app.selected, Some(task(1)), "Shift-Tab goes the other way");
+        assert_eq!((app.focus, app.selected), (Pane::Questions, Some(q(1))));
         assert_eq!(app.screen, Screen::Project);
-        assert_eq!(log_text(&d), before, "Tab only moves the selection");
-        // The hint shows where it fits next to the full labels.
-        assert!(footer_text(false, false, 100).contains("[tab] lists"));
-        assert!(footer_text(true, false, 80).contains("[tab] lists"));
-        assert!(!footer_text(false, false, 80).contains("[tab]"));
+        assert_eq!(log_text(&d), before, "Tab only moves the focus");
+        // The focused window has the heavy border.
+        let l = screen_lines(&app);
+        assert!(find(&l, "Open questions").starts_with('┏'), "{l:#?}");
+        assert!(find(&l, " Tasks ").starts_with('┌'), "{l:#?}");
+        assert!(footer_text(false, false, 100).contains("[tab] window"));
         // On a card Tab does nothing.
+        press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
         press(&mut app, KeyCode::Tab);
@@ -2327,9 +2684,7 @@ pub(crate) mod tests {
     #[test]
     fn card_survives_the_task_vanishing_and_tiny_terminals() {
         let (_d, mut app) = app_with(SEL_LOG);
-        for _ in 0..3 {
-            press(&mut app, KeyCode::Char('j'));
-        }
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
         append(&_d, &format!("{T}6+00:00 DELETE_TASK 1\n"));
         app.poll_log();
@@ -2359,9 +2714,7 @@ pub(crate) mod tests {
     #[test]
     fn card_scrolls_with_j_and_k_and_clamps_after_a_reload() {
         let (d, mut app) = app_with(&long_log());
-        for _ in 0..3 {
-            press(&mut app, KeyCode::Char('j'));
-        }
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
         assert_eq!(app.scroll, 0);
@@ -2372,6 +2725,12 @@ pub(crate) mod tests {
         assert_eq!(app.scroll, 2);
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(app.scroll, 1);
+        // A page is the 20-row screen less the title and footer rows and the borders.
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.scroll, 17);
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.scroll, 0);
         for _ in 0..200 {
             press(&mut app, KeyCode::Char('j'));
         }
@@ -2475,7 +2834,7 @@ pub(crate) mod tests {
     fn h_shows_only_pending_and_failed_and_toggles_back() {
         let (_d, mut app) = app_with(PEND_LOG);
         let all = screen_lines(&app);
-        assert!(all.iter().any(|s| s == "TASKS" || s.trim_end() == "TASKS"));
+        assert!(all.iter().any(|s| s.contains(" Tasks ")));
         for n in [
             "donep",
             "donesub",
@@ -2496,7 +2855,7 @@ pub(crate) mod tests {
         for n in ["donep", "donesub", "donesub2", "donet", "cancelledt"] {
             assert!(!has(&app, n), "{n} in {l:#?}");
         }
-        assert!(has(&app, "TASKS  (pending only · 5 hidden)"), "{l:#?}");
+        assert!(has(&app, "Tasks (pending only · 5 hidden)"), "{l:#?}");
         // the overall count and the footer are unchanged / switched
         assert!(l[0].contains("/"), "{l:#?}");
         assert!(l.last().unwrap().contains("[h] show all"), "{l:#?}");
@@ -2575,7 +2934,7 @@ pub(crate) mod tests {
         assert!(has(&app, "[h] show all"));
         assert!(!has(&app, "olddone"), "{:#?}", screen_lines(&app));
         assert!(has(&app, "oldopen"));
-        assert!(has(&app, "TASKS  (pending only · 1 hidden)"));
+        assert!(has(&app, "Tasks (pending only · 1 hidden)"));
     }
 
     #[test]

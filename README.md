@@ -13,25 +13,29 @@ the agent reads the same log and picks up where it left off.
 
 ## What it looks like
 
-The project screen: open questions are pinned on top, the tasks are below, and the latest
-events are at the bottom.
+The project screen has four windows: open questions, tasks, decisions and the latest
+events. Each scrolls on its own; Tab moves between them.
 
 ```
-estado · voxel                                    ▓▓▓▓░░░ 3/7
-❓ OPEN QUESTIONS
-  Q5  Keep old saves?                      task 9     3m ago
-TASKS
-  ✅ 8   Terrain caves                    💾 🌐 🔀#41   2d ago
-  🔄 9   World saving                     40%
-     ✅ 9.1 Chunk file format             💾            5h ago
-     ⏳ 9.2 Region index      ready to resume (Q3 ✓)
-     ⬜ 9.3 Autosave timer
-  ⬜ 10  Server split
-DECISIONS  D2 zstd: 2x faster load (Q3)
-RECENT
- 3m ago  9  asked Q5: Keep old saves?
- 5h ago  9.1  done: format reads back
- 2d ago  8  pushed to origin/main
+estado · voxel · Family LAN voxel game in Rust + Bevy        ▓▓▓▓░░░ 3/7
+┌ ❓ Open questions (1) ─────────────────────────────────────────────┐
+│ Q5  Keep old saves?                                task 9 · 3m ago │
+└────────────────────────────────────────────────────────────────────┘
+┏ Tasks ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ ✅ 8  Terrain caves                             💾 🌐 🔀#41 2d ago ┃
+┃ 🔄 9  World saving                                             40% ┃
+┃   ✅ 9.1 Chunk file format                               💾 5h ago ┃
+┃   ⏳ 9.2 Region index                       ready to resume (Q3 ✓) ┃
+┃   ⬜ 9.3 Autosave timer                                            ┃
+┃ ⬜ 10 Server split                                                 ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+┌ Decisions (1) ─────────────────────────────────────────────────────┐
+│ D2  zstd: 2x faster load                           task 9 · 6h ago │
+└────────────────────────────────────────────────────────────────────┘
+┌ Recent ────────────────────────────────────────────────────────────┐
+│  3m ago  9  asked Q5: Keep old saves?                              │
+│  5h ago  9.1  done: format reads back                              │
+└────────────────────────────────────────────────────────────────────┘
 ▶ resume: claude --resume 8d3c41…
 ```
 
@@ -123,18 +127,21 @@ registered projects. Agents give each project a one-line description (`estado ab
 most 100 characters): it shows under the project's name in `estado all` and after the name
 on the project screen. Until a project has one, the session-start summary asks for it.
 
-The RECENT panel at the bottom lists the latest events of the current plan, newest first,
-with how long ago each happened. It shows 10 by default, never takes more than a third
-of the window, and always leaves room for a few tasks: `estado --recent 5` shows 5, `estado --recent 0` hides it (it also works as
-`estado --recent 5 all`). The timeline (`t`) colors each event by kind: green done, cyan
+The Recent window lists the latest events of the current plan, newest first, with how
+long ago each happened. It shows 10 by default: `estado --recent 5` shows 5,
+`estado --recent 0` hides it (it also works as `estado --recent 5 all`). The Questions and
+Decisions windows appear when there is something in them. Small windows shrink first, so
+the task list always keeps room. The timeline (`t`) colors each event by kind: green done, cyan
 working, yellow stalled, red failed, magenta questions.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, arrows, mouse wheel | select the previous or next question or task (scrolls the timeline) |
-| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task: open its card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
+| `Tab`, `Shift-Tab` | focus the next or previous window (the focused one has the heavy border) |
+| `j` / `k`, arrows | select the previous or next line in the focused window (scroll the card and timeline) |
+| `PgUp` / `PgDn` | move a window's height (page the card and timeline) |
+| mouse wheel | scroll the window under the pointer |
+| `Enter`, click | on an open question: ask it again in the agent's chat (shown as 💬 until delivered). On a task, a decision or a recent event: open the task's card (`j`/`k` scroll, `Esc` or `←` goes back). A click counts when the button is released on the line it went down on, so a drag sends nothing |
 | `Enter` | on the plans and projects screens: open the selected plan or project |
-| `Tab`, `Shift-Tab` | jump between the open questions and the task list |
 | `Esc`, `←` | go back |
 | `t` | timeline |
 | `p` | past plans |

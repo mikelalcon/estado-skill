@@ -53,7 +53,7 @@ pub(crate) fn event_task(ev: &Event) -> Option<TaskId> {
     }
 }
 
-fn event_question(ev: &Event) -> Option<QId> {
+pub(crate) fn event_question(ev: &Event) -> Option<QId> {
     match ev {
         Event::Ask { q, .. }
         | Event::Answer { q, .. }
