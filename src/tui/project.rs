@@ -474,12 +474,17 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
     };
     let mut c: Vec<String> = if past {
         vec![
+            format!("[enter] open  [tab] lists  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {long}  [q] quit"),
             format!("[enter] open  [Esc] back  [t] timeline  {short}  [q] quit"),
             "[enter] open  [Esc] back  [t] timeline  [q] quit".into(),
         ]
     } else {
         vec![
+            format!(
+                "[enter] open  [tab] lists  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
+            ),
+            format!("[enter] open  [tab] lists  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past plans  [a] all  {short}  [q] quit"),
@@ -873,6 +878,29 @@ impl App {
         }
     }
 
+    /// Tab: select the first item of the other list (open questions and tasks), or of the
+    /// only list there is, and scroll it into view.
+    fn jump_list(&mut self) {
+        self.reconcile_selection();
+        let Some(v) = self.project_view() else { return };
+        let ts = targets(&v, self.area);
+        let first_q = ts.iter().position(|t| matches!(t, Target::Question(_)));
+        let first_t = ts.iter().position(|t| matches!(t, Target::Task(_)));
+        let want = match self.selected {
+            Some(Target::Question(_)) => first_t.or(first_q),
+            Some(Target::Task(_)) => first_q.or(first_t),
+            None => first_q.or(first_t),
+        };
+        let Some(i) = want else { return };
+        self.selected = Some(ts[i]);
+        self.sel_index = i;
+        if let Some(v) = self.project_view()
+            && let Some(s) = follow_scroll(&v, self.area)
+        {
+            self.scroll = s;
+        }
+    }
+
     /// Enter or click on a selected line.
     fn activate(&mut self, t: Target) {
         match t {
@@ -1086,6 +1114,12 @@ impl App {
                 if let Some(t) = self.selected {
                     self.activate(t);
                 }
+            }
+            // With two lists, both directions land on the other one.
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) =>
+            {
+                self.jump_list();
             }
             KeyCode::Enter if self.screen == Screen::Plans => {
                 let i = self.cursor.min(self.last_plan());
@@ -2229,6 +2263,43 @@ pub(crate) mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let l = lines(t.backend().buffer());
         assert!(l[0].contains('…') && l[0].ends_with("0/1"), "{l:#?}");
+    }
+
+    #[test]
+    fn tab_jumps_between_the_question_and_task_lists() {
+        let (d, mut app) = app_with(SEL_LOG);
+        let before = log_text(&d);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, Some(q(1)), "from nothing: the first list");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, Some(task(1)));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, Some(task(2)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, Some(q(1)), "back to the top of the questions");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.selected, Some(task(1)), "Shift-Tab goes the other way");
+        assert_eq!(app.screen, Screen::Project);
+        assert_eq!(log_text(&d), before, "Tab only moves the selection");
+        // The hint shows where it fits next to the full labels.
+        assert!(footer_text(false, false, 100).contains("[tab] lists"));
+        assert!(footer_text(true, false, 80).contains("[tab] lists"));
+        assert!(!footer_text(false, false, 80).contains("[tab]"));
+        // On a card Tab does nothing.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.screen, Screen::Card(TaskId::top(1)));
+    }
+
+    #[test]
+    fn tab_with_one_list_goes_to_its_first_item() {
+        let (_d, mut app) = app_with(TWO_PLANS);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, Some(task(2)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, Some(task(2)));
     }
 
     #[test]
