@@ -180,7 +180,7 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
                 return usage("the description is empty");
             }
             if text.contains(char::is_control) {
-                return usage("the description must be one line");
+                return usage("the description must be one line: no line breaks or tabs");
             }
             if n > MAX_ABOUT {
                 return usage(format!(
@@ -365,11 +365,14 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
         }
         Cmd::About { text } => {
             let now = crate::clock::now();
+            let text = text.trim();
             store.transact_opt_at(&now, |b| {
-                let ev = Event::About { text: text.clone() };
+                let ev = Event::About {
+                    text: text.to_string(),
+                };
                 check(b, &ev)?;
                 // The same text again: nothing to write.
-                Ok((b.about.as_deref() != Some(text.as_str())).then_some(ev))
+                Ok((b.about.as_deref() != Some(text)).then_some(ev))
             })?;
             Ok(ok("ABOUT SET".to_string(), None))
         }

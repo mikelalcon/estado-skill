@@ -93,3 +93,17 @@ fn import_accepts_and_checks_about() {
     .unwrap();
     run(&root, &home, &["import", ".estado/c.txt"]).code(2);
 }
+
+#[test]
+fn about_trims_spaces_and_names_the_problem() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["about", "  A voxel RPG  "]);
+    ok(&root, &home, &["about", "A voxel RPG"]);
+    assert_eq!(
+        log(&root)[1..],
+        [format!("{T} PROJECT_ABOUT \"A voxel RPG\"")]
+    );
+    run(&root, &home, &["about", "a\tb"])
+        .code(2)
+        .stderr(predicates::str::contains("no line breaks or tabs"));
+}
