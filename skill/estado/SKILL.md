@@ -63,7 +63,8 @@ estado wait                               background only, see "Questions the us
 
 Use literal arguments only: no `$(...)`, pipes, redirects or `&&` chains. That keeps
 every call pre-approved and cheap. Put text in double quotes; if it contains `$`,
-a backtick or `!`, use single quotes instead.
+a backtick or `!`, use single quotes instead. Question or decision text that starts with
+`-` goes after `--` (`estado decide -- "-v stays"`).
 `-C PATH` (before the command) targets a project from another folder.
 
 ## Lifecycle

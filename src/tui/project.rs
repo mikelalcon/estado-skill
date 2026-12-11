@@ -1634,11 +1634,9 @@ impl App {
                 }
             }
             KeyCode::Enter if matches!(self.screen, Screen::Decision(_)) => {
+                // Only a task still in the plan: otherwise stay on the card.
                 let task = match self.screen {
-                    Screen::Decision(d) => self
-                        .card_plan()
-                        .and_then(|p| p.decisions.iter().find(|x| x.d == d))
-                        .and_then(|x| x.task),
+                    Screen::Decision(d) => self.card_plan().and_then(|p| dcard::task(p, d)),
                     _ => None,
                 };
                 if let Some(id) = task {
@@ -2586,6 +2584,14 @@ pub(crate) mod tests {
             "Q1 was asked about task 1"
         );
         assert_eq!(log_text(&d), before, "opening cards writes nothing");
+        // A decision whose task was deleted: Enter stays on the card.
+        let (_d3, mut app) = app_with(&format!("{SEL_LOG}{T}5+00:00 DELETE_TASK 2 \"oops\"\n"));
+        let y = row_of(&app, "D1  chose beta");
+        click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Decision(DId(1)));
+        assert_eq!(screen_lines(&app).last().unwrap(), "[Esc] back  [q] quit");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Decision(DId(1)));
         // A decision with no task: its card, and Enter there stays put.
         let (_d2, mut app) = app_with(&format!("{SEL_LOG}{T}5+00:00 DECISION D2 \"general\"\n"));
         let y = row_of(&app, "D2  general");

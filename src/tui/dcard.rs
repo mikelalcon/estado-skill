@@ -8,7 +8,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Padding, Paragraph};
 
 use super::card::{wrap, wrap_lines};
-use super::glyphs::{ago, fit};
+use super::glyphs::{ago, clean, fit};
 use crate::ids::DId;
 use crate::replay::{Decision, Plan};
 
@@ -33,7 +33,7 @@ pub fn lines(plan: &Plan, d: DId, now: Timestamp, width: usize) -> Vec<Line<'sta
         let title = plan
             .tasks
             .get(&t)
-            .map_or(String::new(), |k| format!(" \"{}\"", k.title));
+            .map_or(String::new(), |k| format!(" \"{}\"", clean(&k.title)));
         about.push(format!("task {t}{title}"));
     }
     about.push(format!("decided {}", ago(x.at, now)));
@@ -63,10 +63,17 @@ pub fn lines(plan: &Plan, d: DId, now: Timestamp, width: usize) -> Vec<Line<'sta
 }
 
 pub fn footer(plan: &Plan, d: DId) -> &'static str {
-    match find(plan, d).and_then(|x| x.task) {
+    match task(plan, d) {
         Some(_) => "[enter] task card  [Esc] back  [q] quit",
         None => "[Esc] back  [q] quit",
     }
+}
+
+/// The task the decision is about, while that task is still in the plan.
+pub fn task(plan: &Plan, d: DId) -> Option<crate::ids::TaskId> {
+    find(plan, d)
+        .and_then(|x| x.task)
+        .filter(|t| plan.task(*t).is_some())
 }
 
 fn split(area: Rect) -> (Rect, Rect) {

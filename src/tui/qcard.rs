@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Padding, Paragraph};
 
 use super::card::{wrap, wrap_lines};
 use super::colors::{priority_style, sure_style};
-use super::glyphs::{self, ago, fit};
+use super::glyphs::{self, ago, clean, fit};
 use crate::cli::RecallHow;
 use crate::event::ReplyKind;
 use crate::ids::QId;
@@ -112,7 +112,7 @@ pub fn body(
         let title = plan
             .tasks
             .get(&t)
-            .map_or(String::new(), |k| format!(" \"{}\"", k.title));
+            .map_or(String::new(), |k| format!(" \"{}\"", clean(&k.title)));
         about.insert(0, format!("task {t}{title}"));
     }
     for l in wrap("", &about.join(" · "), width) {
