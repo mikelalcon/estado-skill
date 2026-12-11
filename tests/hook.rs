@@ -666,3 +666,16 @@ fn prompt_hook_with_nothing_to_write_does_not_take_the_lock() {
         t.elapsed()
     );
 }
+
+#[test]
+fn hooks_touch_the_active_file() {
+    let (_d, root, home) = project();
+    assert!(!root.join(".estado/active").exists());
+    let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    estado(&root, &home)
+        .args(["hook", "claude", "prompt"])
+        .write_stdin(stdin)
+        .assert()
+        .success();
+    assert!(root.join(".estado/active").exists());
+}

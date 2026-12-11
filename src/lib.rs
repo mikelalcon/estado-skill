@@ -10,6 +10,7 @@ pub mod hook;
 pub mod ids;
 pub mod import;
 pub mod install;
+pub mod presence;
 pub mod proc;
 pub mod project;
 pub mod recall;

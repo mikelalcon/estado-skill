@@ -261,6 +261,8 @@ pub fn run(
     now: &jiff::ZonedDateTime,
 ) -> Option<String> {
     let root = project::find_root(&input.cwd, home)?;
+    // Any hook means an agent is at work here (see presence); errors are ignored.
+    crate::presence::touch(&root);
     let store = Store::new(root.clone());
     if event == HookEvent::Stop {
         return stop(agent, input, &root, &store);

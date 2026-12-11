@@ -138,6 +138,22 @@ fn live_pid(text: &str) -> Option<u32> {
     (pid != std::process::id() && now_start == start && comm == "estado").then_some(pid)
 }
 
+/// How many registered waiters are still running for this project.
+pub fn live_waiters(store: &Store) -> usize {
+    let Ok(entries) = std::fs::read_dir(wait_dir(store)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            std::fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| live_pid(&t))
+                .is_some()
+        })
+        .count()
+}
+
 fn live_waiter(dir: &std::path::Path, agent: u32) -> Option<u32> {
     live_pid(&std::fs::read_to_string(dir.join(agent.to_string())).ok()?)
 }
