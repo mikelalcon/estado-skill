@@ -164,7 +164,7 @@ fn handoff_prints_brief_and_scopes_to_a_task() {
     assert!(all.contains("Generated 2026-12-10 15:12."));
     let one = ok(&root, &home, &["handoff", "1.1"]);
     assert!(one.contains("task 1.1") && one.contains("lexer done"));
-    assert!(!one.contains("No allocs."));
+    assert!(one.contains("**Parent description**") && one.contains("No allocs."));
     // -C works from another folder
     let o = estado(&home, &home)
         .args(["-C", root.to_str().unwrap(), "handoff"])
